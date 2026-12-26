@@ -1,0 +1,266 @@
+{
+  "description": "01 招生政策与导师论文检索样例。仅 request 与 response 属于接口体；response 展示必要字段。历史示例与实际导入库分开，示例不代表当期规则。",
+  "endpoint": "POST /v1/sources/search",
+  "proposal": "在本地 Demo 的检索路径加 ?demo=true 可查询本样例集。实际返回额外包含审核标注 annotation；缺少发布日期用 null。",
+  "cases": [
+    {
+      "id": "M1",
+      "purpose": "02 科研拓展：作者主页核对论文归属，不推测面试偏好或招生名额。",
+      "request": {
+        "project_id": null,
+        "query": "few-shot learning 的 set-to-set 表示适配",
+        "kinds": [
+          "mentor_paper"
+        ],
+        "version": null,
+        "limit": 3,
+        "filters": {
+          "mentor_id": "demo:han-jia-ye"
+        }
+      },
+      "response": {
+        "sources": [
+          {
+            "source_id": "demo:feat-cvpr2020:v1:abstract",
+            "document_id": "demo:feat-cvpr2020",
+            "version": 1,
+            "project_id": null,
+            "kind": "mentor_paper",
+            "filename": "Few-Shot Learning via Embedding Adaptation with Set-to-Set Functions",
+            "locator": "CVPR 2020，PDF 第 1 页，Abstract",
+            "text": "adapt the instance embeddings to the target classification task with a set-to-set function",
+            "url": "https://openaccess.thecvf.com/content_CVPR_2020/papers/Ye_Few-Shot_Learning_via_Embedding_Adaptation_With_Set-to-Set_Functions_CVPR_2020_paper.pdf",
+            "published_at": null,
+            "mentor_id": "demo:han-jia-ye",
+            "author": "Han-Jia Ye",
+            "profile_url": "https://www.lamda.nju.edu.cn/yehj/"
+          }
+        ]
+      }
+    },
+    {
+      "id": "M0",
+      "purpose": "虚构的已建档但无论文的导师；02 仍能基于个人材料出题。",
+      "request": {
+        "project_id": null,
+        "query": "few-shot learning 的 set-to-set 表示适配",
+        "kinds": [
+          "mentor_paper"
+        ],
+        "version": null,
+        "limit": 3,
+        "filters": {
+          "mentor_id": "demo:no-papers"
+        }
+      },
+      "response": {
+        "sources": []
+      }
+    },
+    {
+      "id": "D2026",
+      "purpose": "2026 级：分开存储入学年份、原通知发布日期与报名截止时间。",
+      "request": {
+        "project_id": null,
+        "query": "学院预报名入口关闭时间",
+        "kinds": [
+          "policy"
+        ],
+        "version": null,
+        "limit": 3,
+        "filters": {
+          "school": "南京大学",
+          "college": "人工智能学院",
+          "admission_year": 2026,
+          "channel": "推免接收",
+          "stage": "预报名"
+        }
+      },
+      "response": {
+        "sources": [
+          {
+            "source_id": "demo:nju-ai-pre-2026:v1:window",
+            "document_id": "demo:nju-ai-pre-2026",
+            "version": 1,
+            "project_id": null,
+            "kind": "policy",
+            "filename": "南京大学人工智能学院2026年接收推荐免试研究生预报名通知",
+            "locator": "内嵌 PDF 第 1 页，首段，学院预报名入口开放与关闭时间",
+            "text": "于2025年8月1日09:00:00开放，8月31日17:00:00关闭。",
+            "url": "https://ai.nju.edu.cn/f6/b8/c53055a784056/page.htm",
+            "published_at": "2025-08-15",
+            "attachment_url": "https://ai.nju.edu.cn/_upload/article/files/75/c8/6e60585842feac831dccff25beda/9724722a-4ea9-4616-a42b-d635eb2a2eb1.pdf",
+            "scope": {
+              "school": "南京大学",
+              "college": "人工智能学院",
+              "admission_year": 2026,
+              "channel": "推免接收",
+              "stage": "预报名"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "D2027",
+      "purpose": "2027 级：分开存储入学年份、原通知发布日期与报名截止时间。",
+      "request": {
+        "project_id": null,
+        "query": "学院预报名入口关闭时间",
+        "kinds": [
+          "policy"
+        ],
+        "version": null,
+        "limit": 3,
+        "filters": {
+          "school": "南京大学",
+          "college": "人工智能学院",
+          "admission_year": 2027,
+          "channel": "推免接收",
+          "stage": "预报名"
+        }
+      },
+      "response": {
+        "sources": [
+          {
+            "source_id": "demo:nju-ai-pre-2027:v1:window",
+            "document_id": "demo:nju-ai-pre-2027",
+            "version": 1,
+            "project_id": null,
+            "kind": "policy",
+            "filename": "南京大学人工智能学院2027年接收推荐免试研究生预报名通知",
+            "locator": "内嵌 PDF 第 1 页，首段，学院预报名入口开放与关闭时间",
+            "text": "于2026年8月3日开放，8月14日17:00:00关闭。",
+            "url": "https://ai.nju.edu.cn/d4/5c/c53055a840796/page.htm",
+            "published_at": "2026-08-03",
+            "attachment_url": "https://ai.nju.edu.cn/_upload/article/files/87/d0/8692cf8b49aab99fd3ab4352dbfb/8fdbea08-676a-42f6-ae9f-ae6f6e3dc31d.pdf",
+            "scope": {
+              "school": "南京大学",
+              "college": "人工智能学院",
+              "admission_year": 2027,
+              "channel": "推免接收",
+              "stage": "预报名"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R2026",
+      "purpose": "2026 级：比较硕士推荐信要求与附件号，不能将附件变化当作新增材料。",
+      "request": {
+        "project_id": null,
+        "query": "申请硕士需要专家推荐信吗？",
+        "kinds": [
+          "policy"
+        ],
+        "version": null,
+        "limit": 3,
+        "filters": {
+          "school": "南京大学",
+          "college": "人工智能学院",
+          "admission_year": 2026,
+          "channel": "推免接收",
+          "stage": "接收细则",
+          "degree_track": "硕士"
+        }
+      },
+      "response": {
+        "sources": [
+          {
+            "source_id": "demo:nju-ai-rules-2026:v1:master-letter",
+            "document_id": "demo:nju-ai-rules-2026",
+            "version": 1,
+            "project_id": null,
+            "kind": "policy",
+            "filename": "南京大学人工智能学院2026年接收推荐免试研究生工作实施细则",
+            "locator": "内嵌 PDF 第 2 页，三、申请材料，第 3 项末尾",
+            "text": "（专家推荐信格式详见附件2）。申请硕士者无需提交专家推荐信。",
+            "url": "https://ai.nju.edu.cn/2025/0912/c17810a788641/page.psp",
+            "published_at": "2025-09-12",
+            "attachment_url": "https://ai.nju.edu.cn/_upload/article/files/d6/d2/f8514b964de0b10db4c737774540/c3fcb894-c49a-4ccb-bc72-bb681681b405.pdf",
+            "scope": {
+              "school": "南京大学",
+              "college": "人工智能学院",
+              "admission_year": 2026,
+              "channel": "推免接收",
+              "stage": "接收细则",
+              "degree_track": "硕士"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R2027",
+      "purpose": "2027 级：比较硕士推荐信要求与附件号，不能将附件变化当作新增材料。",
+      "request": {
+        "project_id": null,
+        "query": "申请硕士需要专家推荐信吗？",
+        "kinds": [
+          "policy"
+        ],
+        "version": null,
+        "limit": 3,
+        "filters": {
+          "school": "南京大学",
+          "college": "人工智能学院",
+          "admission_year": 2027,
+          "channel": "推免接收",
+          "stage": "接收细则",
+          "degree_track": "硕士"
+        }
+      },
+      "response": {
+        "sources": [
+          {
+            "source_id": "demo:nju-ai-rules-2027:v1:master-letter",
+            "document_id": "demo:nju-ai-rules-2027",
+            "version": 1,
+            "project_id": null,
+            "kind": "policy",
+            "filename": "南京大学人工智能学院2027年接收推荐免试研究生工作实施细则",
+            "locator": "内嵌 PDF 第 2 页，三、申请材料，第 3 项末尾",
+            "text": "（专家推荐信格式详见附件3）。申请硕士者无需提交专家推荐信。",
+            "url": "https://ai.nju.edu.cn/de/6c/c53055a843372/page.htm",
+            "published_at": "2026-09-09",
+            "attachment_url": "https://ai.nju.edu.cn/_upload/article/files/3c/d8/e19e049a4006951fe06c95804fb1/514e8f2c-213d-4b87-94a6-257707515ab1.pdf",
+            "scope": {
+              "school": "南京大学",
+              "college": "人工智能学院",
+              "admission_year": 2027,
+              "channel": "推免接收",
+              "stage": "接收细则",
+              "degree_track": "硕士"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R0",
+      "purpose": "模拟只收录上述来源的历史回放。查询时 2027 级接收细则尚未发布，不能借用 2026 级文件，也不能断言免交。",
+      "request": {
+        "project_id": null,
+        "query": "申请硕士需要专家推荐信吗？",
+        "kinds": [
+          "policy"
+        ],
+        "version": null,
+        "limit": 3,
+        "filters": {
+          "school": "南京大学",
+          "college": "人工智能学院",
+          "admission_year": 2027,
+          "channel": "推免接收",
+          "stage": "接收细则",
+          "degree_track": "硕士",
+          "as_of": "2026-08-10"
+        }
+      },
+      "response": {
+        "sources": []
+      }
+    }
+  ]
+}

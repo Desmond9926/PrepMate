@@ -1,0 +1,32 @@
+# Local secrets and user data
+.env
+.env.*
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+*.dat
+
+# Python
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+**/.pytest_cache/
+.ruff_cache/
+**/.ruff_cache/
+*.py[cod]
+
+# Front-end dependencies and build artifacts
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+
+# Logs and editor / OS files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

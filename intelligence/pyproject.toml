@@ -1,0 +1,17 @@
+[project]
+name = "prepmate-intelligence"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.116,<1",
+    "pydantic>=2.11,<3",
+    "uvicorn>=0.35,<1",
+    "python-multipart>=0.0.20,<1",
+    "httpx>=0.28,<1",
+    "pypdf>=6.1,<8",
+    "python-docx>=1.2,<2",
+    "beautifulsoup4>=4.13,<5",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
