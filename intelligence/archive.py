@@ -24,9 +24,11 @@ def initialize(con):
     con.execute("""
         CREATE TABLE IF NOT EXISTS intel_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            fingerprint TEXT NOT NULL UNIQUE,
+            user_id TEXT NOT NULL REFERENCES users(id),
+            fingerprint TEXT NOT NULL,
             message TEXT NOT NULL, reply TEXT NOT NULL, created TEXT NOT NULL,
-            favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1))
+            favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1)),
+            UNIQUE(user_id, fingerprint)
         )
     """)
     if any(c["name"] == "intel_id" for c in con.execute("PRAGMA table_info(turns)")):
@@ -36,7 +38,8 @@ def initialize(con):
     )
     con.execute("CREATE INDEX turns_by_intel ON turns(intel_id)")
     history = con.execute("""
-        SELECT t.id, t.message, t.reply, t.created FROM turns t
+        SELECT t.id, t.message, t.reply, t.created, COALESCE(c.user_id, 'local') AS user_id
+        FROM turns t
         JOIN chats c ON c.id=t.chat_id WHERE c.center='intel' ORDER BY t.id
     """)
     for turn in history:
@@ -44,7 +47,7 @@ def initialize(con):
             reply = json.loads(turn["reply"])
         except json.JSONDecodeError:
             continue
-        item_id, _ = save(con, turn["message"], reply, turn["created"])
+        item_id, _ = save(con, turn["message"], reply, turn["created"], turn["user_id"])
         if item_id is not None:
             con.execute("UPDATE turns SET intel_id=? WHERE id=?", (item_id, turn["id"]))
 
@@ -60,7 +63,7 @@ def grounded(source):
     )
 
 
-def save(con, message, reply, created):
+def save(con, message, reply, created, user_id):
     """Keep the entire ordered result set: [n] indexes include empty matches."""
     if not isinstance(reply, dict) or not isinstance(reply.get("context"), dict):
         return None, False
@@ -79,15 +82,16 @@ def save(con, message, reply, created):
 
     # Repeated identical results share a bookmark. A changed answer or passage
     # is a separate snapshot, never a replacement for a saved conclusion.
+    # 指纹唯一性按用户隔离：不同用户的相同问答各自归档，互不可见。
     content = json.dumps(
         [message, reply["context"], answer, sources], ensure_ascii=False, sort_keys=True
     )
     fingerprint = sha256(content.encode()).hexdigest()
     row = con.execute(
-        """INSERT INTO intel_items(fingerprint, message, reply, created) VALUES (?,?,?,?)
-           ON CONFLICT(fingerprint) DO UPDATE SET created=excluded.created, reply=excluded.reply
+        """INSERT INTO intel_items(user_id, fingerprint, message, reply, created) VALUES (?,?,?,?,?)
+           ON CONFLICT(user_id, fingerprint) DO UPDATE SET created=excluded.created, reply=excluded.reply
            RETURNING id, favorite""",
-        (fingerprint, message, json.dumps(reply, ensure_ascii=False), created),
+        (user_id, fingerprint, message, json.dumps(reply, ensure_ascii=False), created),
     ).fetchone()
     return row["id"], bool(row["favorite"])
 
@@ -142,11 +146,18 @@ def searchable(item, reply):
     return "\n".join(filter(None, values)).casefold()
 
 
-def listing(con, query):
+def listing(con, query, user_id=None):
     normalize = lambda text: re.sub(r"[\s\W_]+", "", text.casefold())
     words = [normalize(word) for word in query.split() if normalize(word)]
     items = []
-    for row in con.execute("SELECT * FROM intel_items ORDER BY created DESC, id DESC"):
+    if user_id is not None:
+        rows = con.execute(
+            "SELECT * FROM intel_items WHERE user_id=? ORDER BY created DESC, id DESC",
+            (user_id,),
+        )
+    else:
+        rows = con.execute("SELECT * FROM intel_items ORDER BY created DESC, id DESC")
+    for row in rows:
         reply = json.loads(row["reply"])
         item = summary(row, reply)
         if words:

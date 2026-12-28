@@ -6,5 +6,6 @@ __pycache__/
 .env
 .env.*
 *.log
+data/
 web/node_modules/
 web/dist/

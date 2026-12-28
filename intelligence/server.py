@@ -1,7 +1,10 @@
-"""Single-user/local PrepMate demo. SQLite stores conversations and source data."""
+"""PrepMate local demo. SQLite stores conversations and source data. 01 情报中心保持单机演示路径；
+新增多用户认证（/v1/auth）、增量迁移（schema.py）与统一配置（app_config.py）。"""
 
 import json
+import logging
 import sqlite3
+import time
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -11,7 +14,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -19,11 +22,34 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+import app_config
 import archive
+import auth
+import banks
 import chat
+import errors
+import growth
+import interview
+import interview_comprehensive
+import interview_english
+import interview_knowledge
+import knowledge
 import llm
+import materials
 import model_config
+import projects
+import resume
+import schema
 import search_config
+import sessions
+import voice
+from auth import get_current_user, owned_or_none, require_admin, require_owner
+
+
+def _guard_legacy_local(owner_id: str) -> None:
+    """旧版数据归系统账号 local 保留：任何登录用户（含管理员）不得修改或删除。"""
+    if owner_id == "local":
+        raise HTTPException(403, "旧版数据由系统账号保留，不可修改或删除")
 from intake import (
     MAX_BYTES,
     Metadata,
@@ -36,7 +62,7 @@ from intake import (
 )
 
 ROOT = Path(__file__).resolve().parent
-DB = ROOT / "prepmate.sqlite3"
+DB = app_config.db_path()
 
 
 @contextmanager
@@ -53,6 +79,9 @@ def db():
 
 @asynccontextmanager
 async def lifespan(app):
+    # 仅当磁盘上已有数据库（存在历史数据）时才允许迁移前自动备份；
+    # 全新数据库（启动时刚创建的空文件）不做无意义备份。
+    had_data = DB.exists() and DB.stat().st_size > 0
     with db() as con:
         con.executescript("""
         CREATE TABLE IF NOT EXISTS chats (
@@ -73,6 +102,7 @@ async def lifespan(app):
             source_id TEXT PRIMARY KEY, done INTEGER NOT NULL CHECK(done IN (0,1))
         );
         """)
+        schema.migrate(con, db_path=DB if had_data else None)
         archive.initialize(con)
     yield
 
@@ -82,6 +112,26 @@ app.add_middleware(
     TrustedHostMiddleware,
     allowed_hosts=["localhost", "127.0.0.1", "testserver", "[::1]"],
 )
+errors.install_handlers(app)
+app.include_router(auth.router)
+app.include_router(auth.me_router)
+app.include_router(resume.router)
+app.include_router(projects.router)
+app.include_router(sessions.router)
+app.include_router(materials.router)
+app.include_router(banks.router)
+app.include_router(interview.router)
+app.include_router(growth.router)
+app.include_router(knowledge.router)
+app.include_router(voice.router)
+
+
+def _is_loopback_client(request: Request) -> bool:
+    """旧版接口在完成 JWT 改造前仅允许本机回环地址访问。"""
+    return bool(
+        request.client
+        and request.client.host in model_config.LOCAL_HOSTS | {"testclient"}
+    )
 
 
 @app.middleware("http")
@@ -89,14 +139,31 @@ async def local_only(request: Request, call_next):
     origin = request.headers.get("origin")
     if request.url.path.startswith(("/v1/model/", "/v1/search/")):
         # Only the local UI (including the Vite same-origin proxy) may manage credentials.
-        if (
-            request.client
-            and request.client.host not in model_config.LOCAL_HOSTS | {"testclient"}
-        ) or (origin and origin != str(request.base_url).rstrip("/")):
+        if not _is_loopback_client(request) or (
+            origin and origin != str(request.base_url).rstrip("/")
+        ):
             return JSONResponse({"detail": "仅允许本机同源访问设置"}, status_code=403)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         return response
+    if (
+        not request.url.path.startswith("/v1/auth/")
+        and not _is_loopback_client(request)
+    ):
+        # 全部业务接口已接入 JWT；此处仅保留部署前的本机访问限制，
+        # /v1/auth/* 除外：注册/登录本身受 JWT 与密码安全保护，须对线上可达。
+        return JSONResponse(
+            {"detail": "服务当前仅允许本机访问，线上开放属部署阶段"},
+            status_code=403,
+        )
+    if origin and urlparse(origin).hostname not in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "testserver",
+    }:
+        return JSONResponse({"detail": "本地演示不接受外站请求"}, status_code=403)
+    return await call_next(request)
     if origin and urlparse(origin).hostname not in {
         "localhost",
         "127.0.0.1",
@@ -107,6 +174,24 @@ async def local_only(request: Request, call_next):
     return await call_next(request)
 
 
+logger = logging.getLogger("prepmate")
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    started = time.perf_counter()
+    response = await call_next(request)
+    elapsed = (time.perf_counter() - started) * 1000
+    logger.info(
+        "%s %s -> %s (%.0fms)",
+        request.method,
+        request.url.path,
+        response.status_code,
+        elapsed,
+    )
+    return response
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
     if request.url.path.startswith(("/v1/model/", "/v1/search/")):
@@ -114,6 +199,9 @@ async def validation_error(request: Request, exc: RequestValidationError):
         return JSONResponse(
             {"detail": "请检查服务地址、模型名称、密钥和参数格式。"}, status_code=422
         )
+    if request.url.path.startswith("/v1/auth/"):
+        # 注册/登录表单不回显用户名与密码。
+        return JSONResponse({"detail": "请核对用户名和密码格式。"}, status_code=422)
     return await request_validation_exception_handler(request, exc)
 
 
@@ -199,7 +287,9 @@ def manual_import(
     metadata: Annotated[str, Form()],
     text: Annotated[str, Form()] = "",
     file: Annotated[UploadFile | None, File()] = None,
+    user: dict = Depends(get_current_user),
 ):
+    require_admin(user)
     try:
         meta = Metadata.model_validate_json(metadata).model_dump(
             mode="json", exclude_none=True
@@ -235,20 +325,22 @@ def manual_import(
         version = last["version"] + 1 if last else 1
         key = uuid4().hex
         con.execute(
-            "INSERT INTO editions(id,doc,version,fingerprint,meta,blocks,created_at) VALUES (?,?,?,?,?,?,?)",
-            (key, doc, version, fingerprint, encode(meta), encode(blocks), now()),
+            "INSERT INTO editions(id,doc,version,fingerprint,meta,blocks,created_at,user_id) VALUES (?,?,?,?,?,?,?,?)",
+            (key, doc, version, fingerprint, encode(meta), encode(blocks), now(), user["id"]),
         )
         return get_edition(con, key)
 
 
 @app.get("/v1/imports/{key}")
-def draft(key: str):
+def draft(key: str, user: dict = Depends(get_current_user)):
+    require_admin(user)
     with db() as con:
         return get_edition(con, key)
 
 
 @app.delete("/v1/imports/{key}")
-def discard(key: str):
+def discard(key: str, user: dict = Depends(get_current_user)):
+    require_admin(user)
     with db() as con:
         if (
             con.execute(
@@ -261,7 +353,8 @@ def discard(key: str):
 
 
 @app.post("/v1/imports/{key}/publish")
-def publish(key: str, body: Review):
+def publish(key: str, body: Review, user: dict = Depends(get_current_user)):
+    require_admin(user)
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         row = get_edition(con, key)
@@ -282,12 +375,12 @@ def publish(key: str, body: Review):
 
 
 @app.post("/v1/sources/search")
-def search(req: Search, demo: bool = False):
+def search(req: Search, demo: bool = False, user: dict = Depends(get_current_user)):
     return {"sources": search_sources(published(demo), req)}
 
 
 @app.post("/v1/sources/resolve")
-def resolve(req: Resolve):
+def resolve(req: Resolve, user: dict = Depends(get_current_user)):
     ids = list(dict.fromkeys(req.source_ids))
     keys = [i.partition(":")[0] for i in ids if not i.startswith("demo:")]
     rows = examples() if any(i.startswith("demo:") for i in ids) else []
@@ -309,8 +402,8 @@ def resolve(req: Resolve):
 
 
 @app.get("/v1/library")
-def library(demo: bool = False):
-    return {"sources": latest_sources(demo), **studio()}
+def library(demo: bool = False, user: dict = Depends(get_current_user)):
+    return {"sources": latest_sources(demo), **studio(user)}
 
 
 def latest_sources(demo=False):
@@ -322,7 +415,7 @@ def latest_sources(demo=False):
 
 
 @app.get("/v1/studio")
-def studio():
+def studio(user: dict = Depends(get_current_user)):
     """The empty chat screen should not load any policy content."""
     with db() as con:
         drafts = [
@@ -332,11 +425,16 @@ def studio():
                 "version": r["version"],
             }
             for r in con.execute(
-                "SELECT id,meta,version FROM editions WHERE reviews IS NULL ORDER BY created_at DESC"
+                "SELECT id,meta,version FROM editions WHERE reviews IS NULL AND user_id=?"
+                " ORDER BY created_at DESC",
+                (user["id"],),
             )
         ]
         done = [
-            r[0] for r in con.execute("SELECT source_id FROM progress WHERE done=1")
+            r[0]
+            for r in con.execute(
+                "SELECT source_id FROM progress WHERE done=1 AND user_id=?", (user["id"],)
+            )
         ]
     return {
         "drafts": drafts,
@@ -346,14 +444,15 @@ def studio():
 
 
 @app.put("/v1/checklist/{source_id}")
-def set_progress(source_id: str, done: bool):
-    src = resolve(Resolve(source_ids=[source_id]))["sources"]
+def set_progress(source_id: str, done: bool, user: dict = Depends(get_current_user)):
+    src = resolve(Resolve(source_ids=[source_id]), user)["sources"]
     if not src or src[0]["annotation"]["state"] not in ("必做", "参考"):
         raise HTTPException(422, "只能更新已发布的待办或阅读任务")
     with db() as con:
         con.execute(
-            "INSERT INTO progress VALUES (?,?) ON CONFLICT(source_id) DO UPDATE SET done=excluded.done",
-            (source_id, done),
+            "INSERT INTO progress(user_id, source_id, done) VALUES (?,?,?) "
+            "ON CONFLICT(user_id, source_id) DO UPDATE SET done=excluded.done",
+            (user["id"], source_id, done),
         )
     return {"done": done}
 
@@ -363,7 +462,7 @@ def model_configured():
 
 
 @app.get("/v1/model/settings")
-def model_settings():
+def model_settings(user: dict = Depends(get_current_user)):
     return model_config.public_settings()
 
 
@@ -375,7 +474,8 @@ def candidate(form: model_config.Settings) -> model_config.Settings:
 
 
 @app.put("/v1/model/settings")
-def save_model_settings(form: model_config.Settings):
+def save_model_settings(form: model_config.Settings, user: dict = Depends(get_current_user)):
+    require_admin(user)
     config = candidate(form)
     try:
         model_config.save(config)
@@ -387,7 +487,8 @@ def save_model_settings(form: model_config.Settings):
 
 
 @app.delete("/v1/model/settings")
-def clear_model_settings():
+def clear_model_settings(user: dict = Depends(get_current_user)):
+    require_admin(user)
     try:
         model_config.clear()
     except OSError:
@@ -398,7 +499,8 @@ def clear_model_settings():
 
 
 @app.post("/v1/model/test")
-async def test_model_connection(form: model_config.Settings):
+async def test_model_connection(form: model_config.Settings, user: dict = Depends(get_current_user)):
+    require_admin(user)
     config = candidate(form)
     try:
         result = await llm.json_async(
@@ -413,7 +515,7 @@ async def test_model_connection(form: model_config.Settings):
 
 
 @app.get("/v1/search/settings")
-def search_settings():
+def search_settings(user: dict = Depends(get_current_user)):
     return search_config.public_settings()
 
 
@@ -425,7 +527,8 @@ def search_candidate(form: search_config.SearchForm) -> tuple[str, str]:
 
 
 @app.put("/v1/search/settings")
-def save_search_settings(form: search_config.SearchForm):
+def save_search_settings(form: search_config.SearchForm, user: dict = Depends(get_current_user)):
+    require_admin(user)
     key, source = search_candidate(form)
     if source == "entered":
         try:
@@ -438,7 +541,8 @@ def save_search_settings(form: search_config.SearchForm):
 
 
 @app.delete("/v1/search/settings")
-def clear_search_settings():
+def clear_search_settings(user: dict = Depends(get_current_user)):
+    require_admin(user)
     try:
         search_config.clear()
     except OSError:
@@ -449,7 +553,8 @@ def clear_search_settings():
 
 
 @app.post("/v1/search/test")
-async def test_search_connection(form: search_config.SearchForm):
+async def test_search_connection(form: search_config.SearchForm, user: dict = Depends(get_current_user)):
+    require_admin(user)
     key, _ = search_candidate(form)
     try:
         async with httpx.AsyncClient(timeout=12) as client:
@@ -487,11 +592,12 @@ async def test_search_connection(form: search_config.SearchForm):
 
 
 @app.post("/v1/imports/{key}/suggest")
-def suggest(key: str):
+def suggest(key: str, user: dict = Depends(get_current_user)):
     """Explicit opt-in only. The model cannot publish or modify the original."""
+    require_admin(user)
     if not model_configured():
         raise HTTPException(409, "未配置模型，可直接人工核对")
-    row = draft(key)
+    row = draft(key, user)
     if row["reviews"] is not None:
         raise HTTPException(409, "仅可分析待审核草稿")
     parts = [{"index": i, "text": b["text"]} for i, b in enumerate(row["blocks"])]
@@ -529,61 +635,81 @@ def suggest(key: str):
 
 
 @app.get("/v1/intel")
-def intel_items(q: Annotated[str, Query(max_length=300)] = ""):
+def intel_items(q: Annotated[str, Query(max_length=300)] = "", user: dict = Depends(get_current_user)):
     with db() as con:
-        return archive.listing(con, q)
+        return archive.listing(con, q, user["id"])
 
 
 @app.get("/v1/intel/{item_id}")
-def get_intel(item_id: int):
+def get_intel(item_id: int, user: dict = Depends(get_current_user)):
     with db() as con:
-        row = con.execute("SELECT * FROM intel_items WHERE id=?", (item_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "情报不存在或已移除")
+        row = owned_or_none(
+            con,
+            "SELECT * FROM intel_items WHERE id=?",
+            (item_id,),
+            user,
+            "user_id",
+        )
     reply = json.loads(row["reply"])
     return {**archive.summary(row, reply), "reply": reply}
 
 
 @app.put("/v1/intel/{item_id}/favorite")
-def favorite_intel(item_id: int, value: bool):
+def favorite_intel(item_id: int, value: bool, user: dict = Depends(get_current_user)):
     with db() as con:
-        result = con.execute(
+        row = owned_or_none(
+            con,
+            "SELECT * FROM intel_items WHERE id=?",
+            (item_id,),
+            user,
+            "user_id",
+        )
+        require_owner(row["user_id"], user)
+        _guard_legacy_local(row["user_id"])
+        con.execute(
             "UPDATE intel_items SET favorite=? WHERE id=?", (value, item_id)
         )
-        if not result.rowcount:
-            raise HTTPException(404, "情报不存在或已移除")
     return {"id": item_id, "favorite": value}
 
 
 @app.delete("/v1/intel/{item_id}")
-def remove_intel(item_id: int):
+def remove_intel(item_id: int, user: dict = Depends(get_current_user)):
     with db() as con:
-        result = con.execute("DELETE FROM intel_items WHERE id=?", (item_id,))
-        if not result.rowcount:
-            raise HTTPException(404, "情报不存在或已移除")
+        row = owned_or_none(
+            con,
+            "SELECT * FROM intel_items WHERE id=?",
+            (item_id,),
+            user,
+            "user_id",
+        )
+        require_owner(row["user_id"], user)
+        _guard_legacy_local(row["user_id"])
+        con.execute("DELETE FROM intel_items WHERE id=?", (item_id,))
     return {"deleted": True}
 
 
 @app.get("/v1/chats")
-def recent_chats():
+def recent_chats(user: dict = Depends(get_current_user)):
     with db() as con:
         return [
             dict(r)
-            for r in con.execute("SELECT * FROM chats ORDER BY updated DESC LIMIT 80")
+            for r in con.execute(
+                "SELECT * FROM chats WHERE user_id=? ORDER BY updated DESC LIMIT 80",
+                (user["id"],),
+            )
         ]
 
 
-def thread_data(con, key):
-    row = con.execute("SELECT * FROM chats WHERE id=?", (key,)).fetchone()
-    if not row:
-        raise HTTPException(404, "对话不存在或已删除")
-    return dict(row)
+def thread_data(con, key, user):
+    return owned_or_none(
+        con, "SELECT * FROM chats WHERE id=?", (key,), user, "user_id"
+    )
 
 
 @app.get("/v1/chats/{key}")
-def get_chat(key: str):
+def get_chat(key: str, user: dict = Depends(get_current_user)):
     with db() as con:
-        data = thread_data(con, key)
+        data = dict(thread_data(con, key, user))
         data["turns"] = [
             {
                 **dict(r),
@@ -601,17 +727,21 @@ def get_chat(key: str):
 
 
 @app.delete("/v1/chats/{key}")
-def remove_chat(key: str):
+def remove_chat(key: str, user: dict = Depends(get_current_user)):
     with db() as con:
-        thread_data(con, key)
+        row = thread_data(con, key, user)
+        require_owner(row["user_id"], user)
+        _guard_legacy_local(row["user_id"])
         con.execute("DELETE FROM chats WHERE id=?", (key,))
     return {"deleted": True}
 
 
-def interview_records():
+def interview_records(user_id):
     with db() as con:
         rows = con.execute(
-            "SELECT chat_id,message,reply FROM turns JOIN chats ON chats.id=turns.chat_id WHERE center='interview' ORDER BY turns.id"
+            "SELECT chat_id,message,reply FROM turns JOIN chats ON chats.id=turns.chat_id "
+            "WHERE center='interview' AND chats.user_id=? ORDER BY turns.id",
+            (user_id,),
         ).fetchall()
     prior = {}
     answers = []
@@ -631,7 +761,7 @@ def interview_records():
 
 
 @app.post("/v1/chat")
-async def converse(req: chat.ChatRequest):
+async def converse(req: chat.ChatRequest, user: dict = Depends(get_current_user)):
     text = req.message.strip()
     if not text:
         raise HTTPException(422, "请输入问题")
@@ -640,7 +770,7 @@ async def converse(req: chat.ChatRequest):
     previous = {}
     if req.chat_id:
         with db() as con:
-            if thread_data(con, key)["center"] != req.center:
+            if thread_data(con, key, user)["center"] != req.center:
                 raise HTTPException(409, "请在对应中心继续这段对话")
             last = con.execute(
                 "SELECT id,reply FROM turns WHERE chat_id=? ORDER BY id DESC LIMIT 1",
@@ -653,12 +783,12 @@ async def converse(req: chat.ChatRequest):
     elif req.center == "interview":
         answer = chat.interview(text, previous)
     else:
-        answer = chat.growth(text, interview_records())
+        answer = chat.growth(text, interview_records(user["id"]))
     ts = now()
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         if req.chat_id:
-            thread_data(con, key)
+            thread_data(con, key, user)
             current = con.execute(
                 "SELECT MAX(id) FROM turns WHERE chat_id=?", (key,)
             ).fetchone()[0]
@@ -667,14 +797,15 @@ async def converse(req: chat.ChatRequest):
             con.execute("UPDATE chats SET updated=? WHERE id=?", (ts, key))
         else:
             con.execute(
-                "INSERT INTO chats VALUES (?,?,?,?)", (key, req.center, text[:45], ts)
+                "INSERT INTO chats(id, center, title, updated, user_id) VALUES (?,?,?,?,?)",
+                (key, req.center, text[:45], ts, user["id"]),
             )
         intel_id, favorite = None, False
         if req.center == "intel":
-            intel_id, favorite = archive.save(con, text, answer, ts)
+            intel_id, favorite = archive.save(con, text, answer, ts, user["id"])
         turn_id = con.execute(
-            "INSERT INTO turns(chat_id,message,reply,created,intel_id) VALUES (?,?,?,?,?)",
-            (key, text, encode(answer), ts, intel_id),
+            "INSERT INTO turns(chat_id,message,reply,created,intel_id,user_id) VALUES (?,?,?,?,?,?)",
+            (key, text, encode(answer), ts, intel_id, user["id"]),
         ).lastrowid
     return {
         "chat_id": key,

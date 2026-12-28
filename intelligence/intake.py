@@ -9,6 +9,7 @@ from zipfile import BadZipFile, ZipFile
 
 from docx import Document
 from docx.table import Table
+from pptx import Presentation
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 from pypdf import PdfReader
 
@@ -120,8 +121,31 @@ def _blocks(name: str, data: bytes):
                     yield f"DOCX 块 {i} 表格行 {j}", " | ".join(c.text for c in row.cells)
             else:
                 yield f"DOCX 段落 {i}", part.text
+    elif suffix == ".pptx":
+        prs = Presentation(BytesIO(data))
+        if len(prs.slides) > 200:
+            raise ValueError("PPTX 页数过多，请拆分后导入")
+        for i, slide in enumerate(prs.slides, 1):
+            parts = []
+            if slide.shapes.title and slide.shapes.title.text.strip():
+                parts.append(slide.shapes.title.text.strip())
+            for shape in slide.shapes:
+                if shape.has_table:
+                    for row in shape.table.rows:
+                        parts.append(" | ".join(c.text for c in row.cells))
+                elif shape.has_text_frame and shape != slide.shapes.title:
+                    text = shape.text_frame.text.strip()
+                    if text:
+                        parts.append(text)
+            if slide.has_notes_slide:
+                notes = slide.notes_slide.notes_text_frame.text.strip()
+                if notes:
+                    parts.append("备注：" + notes)
+            raw = "\n".join(parts).strip()
+            if raw:
+                yield f"PPTX 第 {i} 页", raw
     else:
-        raise ValueError("仅接受文字 PDF、DOCX、UTF-8 TXT 或直接粘贴文本")
+        raise ValueError("仅接受文字 PDF、DOCX、PPTX、UTF-8 TXT 或直接粘贴文本")
 
 
 def parse(name: str, data: bytes) -> list[dict]:

@@ -401,6 +401,30 @@ nav button i {
   flex: none;
   max-width: 94%;
 }
+.lock-screen {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  min-height: 0;
+}
+.lock-screen .hero {
+  margin: auto;
+}
+.lock-screen .hero button {
+  margin-top: 20px;
+  padding: 11px 30px;
+  border: none;
+  border-radius: 10px;
+  background: #11665c;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.lock-screen .hero button:hover {
+  background: #0d544c;
+}
 .campus {
   display: block;
   width: clamp(267px, 39vh, 364px);

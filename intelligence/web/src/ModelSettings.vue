@@ -3,9 +3,11 @@ import { computed, reactive, ref } from 'vue'
 import { ElDrawer, ElMessage } from 'element-plus'
 import { CircleCheck, Connection, Hide, Lock, Search, View } from '@element-plus/icons-vue'
 import { api, message } from './api'
+import { isAuthed, auth } from './auth'
 
 const open = defineModel<boolean>({ required: true })
-const emit = defineEmits<{ changed: [] }>()
+const emit = defineEmits<{ changed: []; 'need-login': [] }>()
+const isAdmin = computed(() => auth.current?.user?.role === 'admin')
 const sources = { none: '未配置', env: '环境变量', local: '本机配置', invalid: '配置异常' }
 interface PublicSettings {
   source: keyof typeof sources
@@ -58,6 +60,15 @@ function close() {
   searchForm.api_key = ''
   searchReveal.value = false
   resetFeedback()
+}
+function openPanel() {
+  // 全部功能要求登录；配置写操作仅限管理员（后端强制，前端按角色隐藏）。
+  if (!isAuthed()) {
+    open.value = false
+    emit('need-login')
+    return
+  }
+  run('load')
 }
 async function run(action: Action) {
   if (busy.value) return
@@ -146,10 +157,23 @@ function submitSearch(event: SubmitEvent) {
     :close-on-click-modal="false"
     :close-on-press-escape="!writing"
     :show-close="!writing"
-    @open="run('load')"
+    @open="openPanel"
     @close="close"
   >
-    <template v-if="saved">
+    <template v-if="saved && !isAdmin">
+      <div class="row">
+        <h2 class="provider"><Connection />OpenAI 兼容接口</h2>
+        <span class="state" :class="{ enabled: saved.enabled }">{{ sources[saved.source] }}</span>
+      </div>
+      <p class="note">当前账号为普通用户：仅可查看模型与搜索配置状态。修改、清除与连接测试需要管理员权限。</p>
+      <div class="row">
+        <h2 class="provider"><Search />联网搜索</h2>
+        <span class="state" :class="{ enabled: searchSaved?.enabled }">
+          {{ searchSaved?.provider || '—' }}<template v-if="searchSaved && searchSaved.source !== 'none'"> · {{ sources[searchSaved.source] }}</template>
+        </span>
+      </div>
+    </template>
+    <template v-else-if="saved">
       <div class="row">
         <h2 class="provider"><Connection />OpenAI 兼容接口</h2>
         <span class="state" :class="{ enabled: saved.enabled }">{{ sources[saved.source] }}</span>
@@ -239,7 +263,7 @@ function submitSearch(event: SubmitEvent) {
     <button v-else class="secondary" @click="run('load')">重新加载</button>
     <template #footer>
       <p v-if="error" role="alert" class="err">{{ error }}</p>
-      <template v-if="saved">
+      <template v-if="saved && isAdmin">
         <p v-if="tested" class="success" role="status"><CircleCheck />连接成功，模型已返回有效的 JSON。</p>
         <small v-else class="test-note">测试只发送固定消息，不发送历史对话，也不保存设置。</small>
         <div class="row actions-row">

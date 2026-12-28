@@ -7,6 +7,9 @@ import pytest
 from docx import Document
 from fastapi.testclient import TestClient
 
+import app_config
+import auth
+import db as dbmod
 import model_config
 import search_config
 import server
@@ -26,8 +29,27 @@ def isolated_model_settings(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(server, "DB", tmp_path / "only-test.sqlite3")
+    db_path = tmp_path / "only-test.sqlite3"
+    monkeypatch.setattr(server, "DB", db_path)
+    monkeypatch.setattr(app_config, "db_path", lambda: db_path)
     with TestClient(server.app) as c:
+        # 认证收口后：旧版接口一律要求登录。
+        # admin1 = 管理员（公共资料维护 + 模型/搜索配置）；user1 = 普通用户。
+        for name in ("admin1", "user1"):
+            c.post(
+                "/v1/auth/register",
+                json={"username": name, "password": "password123"},
+            )
+        with dbmod.connect() as con:
+            auth.promote_admin(con, "admin1")
+        admin_token = c.post(
+            "/v1/auth/login", json={"username": "admin1", "password": "password123"}
+        ).json()["token"]
+        user_token = c.post(
+            "/v1/auth/login", json={"username": "user1", "password": "password123"}
+        ).json()["token"]
+        c.admin = {"Authorization": "Bearer " + admin_token}
+        c.user = {"Authorization": "Bearer " + user_token}
         yield c
 
 
@@ -53,12 +75,20 @@ def intake(
             author="示例作者",
             profile_url="https://example.org/author",
         )
-    return c.post("/v1/imports", data={"metadata": json.dumps(meta), "text": text})
+    return c.post(
+        "/v1/imports",
+        data={"metadata": json.dumps(meta), "text": text},
+        headers=getattr(c, "admin", {}),
+    )
 
 
 def publish(c, key, state="必做", index=0, value="携带证件"):
     item = {"index": index, "topic": "报到材料", "value": value, "state": state}
-    return c.post(f"/v1/imports/{key}/publish", json={"items": [item]})
+    return c.post(
+        f"/v1/imports/{key}/publish",
+        json={"items": [item]},
+        headers=getattr(c, "admin", {}),
+    )
 
 
 def test_manual_flow_sqlite_and_history(client):
@@ -67,39 +97,54 @@ def test_manual_flow_sqlite_and_history(client):
     key = first["id"]
     assert first["version"] == 1 and len(first["blocks"]) == 2
     assert intake(c).json()["duplicate"]
-    assert c.post("/v1/sources/search", json={}).json()["sources"] == []
+    assert c.post("/v1/sources/search", json={}, headers=c.user).json()["sources"] == []
     assert publish(c, key, index=2).status_code == 422
-    assert c.post(f"/v1/imports/{key}/suggest").status_code == 409
+    assert c.post(f"/v1/imports/{key}/suggest", headers=c.admin).status_code == 409
     a = publish(c, key).json()["sources"][0]
     assert a["text"] == "示例：请携带证件。"
     assert publish(c, key).status_code == 409
-    assert c.delete(f"/v1/imports/{key}").status_code == 409
-    assert c.post("/v1/sources/search", json={"query": "证件"}).json()["sources"] == [a]
+    assert c.delete(f"/v1/imports/{key}", headers=c.admin).status_code == 409
+    assert c.post("/v1/sources/search", json={"query": "证件"}, headers=c.user).json()["sources"] == [a]
     assert (
-        c.post("/v1/sources/search", json={"filters": {"admission_year": 2025}}).json()[
-            "sources"
-        ]
+        c.post(
+            "/v1/sources/search",
+            json={"filters": {"admission_year": 2025}},
+            headers=c.user,
+        ).json()["sources"]
         == []
     )
-    assert c.put(f"/v1/checklist/{a['source_id']}?done=true").status_code == 200
+    assert c.put(f"/v1/checklist/{a['source_id']}?done=true", headers=c.user).status_code == 200
     second = intake(c, "材料调整为申请表。", date="2025-04-09").json()
-    assert c.get("/v1/library").json()["sources"] == [a]
+    assert c.get("/v1/library", headers=c.user).json()["sources"] == [a]
     b = publish(c, second["id"], value="申请表").json()["sources"][0]
     assert (
         b["version"] == 2
         and b["document_id"] == a["document_id"]
         and b["source_id"] != a["source_id"]
     )
-    assert c.post("/v1/sources/search", json={"query": "证件"}).json()["sources"] == []
+    assert c.post("/v1/sources/search", json={"query": "证件"}, headers=c.user).json()["sources"] == []
     assert c.post(
-        "/v1/sources/search", json={"filters": {"as_of": "2025-04-03"}}
+        "/v1/sources/search",
+        json={"filters": {"as_of": "2025-04-03"}},
+        headers=c.user,
     ).json()["sources"] == [a]
     old = c.post(
-        "/v1/sources/resolve", json={"source_ids": [a["source_id"], "missing"]}
+        "/v1/sources/resolve",
+        json={"source_ids": [a["source_id"], "missing"]},
+        headers=c.user,
     ).json()
     assert old == {"sources": [a], "missing_ids": ["missing"]}
     with TestClient(server.app) as reopened:
-        data = reopened.get("/v1/library").json()
+        reopened.post(
+            "/v1/auth/register",
+            json={"username": "user1", "password": "password123"},
+        )
+        token = reopened.post(
+            "/v1/auth/login",
+            json={"username": "user1", "password": "password123"},
+        ).json()["token"]
+        headers = {"Authorization": "Bearer " + token}
+        data = reopened.get("/v1/library", headers=headers).json()
         assert data["sources"] == [b] and data["done"] == [a["source_id"]]
     with sqlite3.connect(server.DB) as db:
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -113,18 +158,18 @@ def test_examples_isolated(client):
     )
     assert len(samples["cases"]) == 7
     for case in samples["cases"]:
-        data = client.post("/v1/sources/search?demo=true", json=case["request"]).json()[
-            "sources"
-        ]
+        data = client.post(
+            "/v1/sources/search?demo=true", json=case["request"], headers=client.user
+        ).json()["sources"]
         expected = case["response"]["sources"]
         assert [s["source_id"] for s in data] == [s["source_id"] for s in expected], (
             case["id"]
         )
         for actual, ref in zip(data, expected):
             assert all(actual[k] == v for k, v in ref.items())
-        assert not client.post("/v1/sources/search", json=case["request"]).json()[
-            "sources"
-        ]
+        assert not client.post(
+            "/v1/sources/search", json=case["request"], headers=client.user
+        ).json()["sources"]
 
 
 def test_mentor_is_not_policy(client):
@@ -134,16 +179,25 @@ def test_mentor_is_not_policy(client):
     assert not client.post(
         "/v1/sources/search",
         json={"kinds": ["mentor_paper"], "filters": {"mentor_id": "other"}},
+        headers=client.user,
     ).json()["sources"]
 
 
 def test_manual_only(client):
     assert (
-        client.post("/v1/imports", data={"metadata": "{}", "text": "bad"}).status_code
+        client.post(
+            "/v1/imports",
+            data={"metadata": "{}", "text": "bad"},
+            headers=client.admin,
+        ).status_code
         == 422
     )
     assert (
-        client.post("/v1/sources/search", json={"kinds": ["unknown"]}).status_code
+        client.post(
+            "/v1/sources/search",
+            json={"kinds": ["unknown"]},
+            headers=client.user,
+        ).status_code
         == 422
     )
     assert (
@@ -153,8 +207,8 @@ def test_manual_only(client):
         == 403
     )
     key = intake(client).json()["id"]
-    assert client.delete(f"/v1/imports/{key}").status_code == 200
-    assert client.get("/v1/library").json()["drafts"] == []
+    assert client.delete(f"/v1/imports/{key}", headers=client.admin).status_code == 200
+    assert client.get("/v1/library", headers=client.user).json()["drafts"] == []
 
 
 def test_docx_and_empty_files():
@@ -195,9 +249,9 @@ def test_model_requires_manual_publication(client, monkeypatch):
         )
 
     monkeypatch.setattr(httpx, "post", fake)
-    response = client.post(f"/v1/imports/{key}/suggest")
+    response = client.post(f"/v1/imports/{key}/suggest", headers=client.admin)
     assert response.json()["items"][0]["index"] == 0
-    assert client.get("/v1/library").json()["sources"] == []
+    assert client.get("/v1/library", headers=client.user).json()["sources"] == []
 
 
 def ask(client, message, chat_id=None, center="intel", online=True):
@@ -209,6 +263,7 @@ def ask(client, message, chat_id=None, center="intel", online=True):
             "chat_id": chat_id,
             "online": online,
         },
+        headers=getattr(client, "user", {}),
     )
     assert r.status_code == 200, r.text
     return r.json()
@@ -224,8 +279,8 @@ def test_dialogue_missing_school_compares_after_clarification(client, monkeypatc
         return [], "empty"
 
     monkeypatch.setattr(live, "online", online)
-    assert client.get("/v1/chats").json() == []
-    assert "sources" not in client.get("/v1/studio").json()
+    assert client.get("/v1/chats", headers=client.user).json() == []
+    assert "sources" not in client.get("/v1/studio", headers=client.user).json()
     first = ask(client, "帮我对比两届推免政策")
     key = first["chat_id"]
     assert "哪所" in first["reply"]["answer"] and not first["reply"]["results"]
@@ -235,19 +290,21 @@ def test_dialogue_missing_school_compares_after_clarification(client, monkeypatc
     assert calls[0]["years"] == [2027, 2026]
     assert calls[0]["college"] == "人工智能学院" and calls[0]["topic"] == "推荐信"
     assert not last["reply"]["results"] and "未找到" in last["reply"]["answer"]
-    assert len(client.get("/v1/chats/" + key).json()["turns"]) == 3
-    assert client.get("/v1/chats").json()[0]["center"] == "intel"
+    assert len(client.get("/v1/chats/" + key, headers=client.user).json()["turns"]) == 3
+    assert client.get("/v1/chats", headers=client.user).json()[0]["center"] == "intel"
     assert (
         client.post(
-            "/v1/chat", json={"center": "growth", "message": "复盘", "chat_id": key}
+            "/v1/chat",
+            json={"center": "growth", "message": "复盘", "chat_id": key},
+            headers=client.user,
         ).status_code
         == 409
     )
-    assert client.delete("/v1/chats/" + key).status_code == 200
-    assert client.get("/v1/chats/" + key).status_code == 404
+    assert client.delete("/v1/chats/" + key, headers=client.user).status_code == 200
+    assert client.get("/v1/chats/" + key, headers=client.user).status_code == 404
     with sqlite3.connect(server.DB) as con:
         assert con.execute("select count(*) from turns").fetchone()[0] == 0
-    assert client.post("/v1/chat", json={"message": "    "}).status_code == 422
+    assert client.post("/v1/chat", json={"message": "    "}, headers=client.user).status_code == 422
 
 
 def test_live_pages_reloaded_history_is_snapshot(client, monkeypatch):
@@ -293,10 +350,10 @@ def test_live_pages_reloaded_history_is_snapshot(client, monkeypatch):
     assert len(counter) == 3
     assert (
         "1份推荐信"
-        in client.get("/v1/chats/" + key).json()["turns"][0]["reply"]["answer"]
+        in client.get("/v1/chats/" + key, headers=client.user).json()["turns"][0]["reply"]["answer"]
     )
     assert len(counter) == 3
-    assert not client.get("/v1/library").json()["sources"]
+    assert not client.get("/v1/library", headers=client.user).json()["sources"]
 
 
 def test_intel_archive_auto_saves_only_grounded_answers_and_survives_chat_delete(
@@ -322,26 +379,28 @@ def test_intel_archive_auto_saves_only_grounded_answers_and_survives_chat_delete
     first = ask(client, "测试大学2027年推免报名截止时间")
     item_id = first["intel_id"]
     assert item_id and first["favorite"] is False
-    item = client.get(f"/v1/intel/{item_id}").json()
+    item = client.get(f"/v1/intel/{item_id}", headers=client.user).json()
     assert item["reply"]["results"][0]["passages"] == source["passages"]
     assert item["school"] == "测试大学" and item["years"] == [2027]
 
-    assert client.put(f"/v1/intel/{item_id}/favorite?value=true").json() == {
+    assert client.put(
+        f"/v1/intel/{item_id}/favorite?value=true", headers=client.user
+    ).json() == {
         "id": item_id,
         "favorite": True,
     }
     repeated = ask(client, "测试大学2027年推免报名截止时间")
     assert repeated["intel_id"] == item_id and repeated["favorite"] is True
-    assert len(client.get("/v1/intel").json()) == 1
-    assert len(client.get("/v1/intel", params={"q": "截止 7月15日"}).json()) == 1
-    assert client.get("/v1/intel", params={"q": "不存在的关键词"}).json() == []
+    assert len(client.get("/v1/intel", headers=client.user).json()) == 1
+    assert len(client.get("/v1/intel", params={"q": "截止 7月15日"}, headers=client.user).json()) == 1
+    assert client.get("/v1/intel", params={"q": "不存在的关键词"}, headers=client.user).json() == []
 
     # Details and keyword search use only the saved JSON, not external retrieval.
-    detail = client.get(f"/v1/intel/{item_id}").json()
+    detail = client.get(f"/v1/intel/{item_id}", headers=client.user).json()
     assert detail["reply"]["answer"] == first["reply"]["answer"]
     assert len(calls) == 2
-    assert client.delete("/v1/chats/" + first["chat_id"]).status_code == 200
-    assert client.get(f"/v1/intel/{item_id}").json()["favorite"] is True
+    assert client.delete("/v1/chats/" + first["chat_id"], headers=client.user).status_code == 200
+    assert client.get(f"/v1/intel/{item_id}", headers=client.user).json()["favorite"] is True
 
 
 def test_intel_archive_skips_ungrounded_results_and_deletion_stays_separate(
@@ -363,10 +422,10 @@ def test_intel_archive_skips_ungrounded_results_and_deletion_stays_separate(
     monkeypatch.setattr(live, "online", empty)
     turn = ask(client, "测试大学2027推免政策")
     assert turn["intel_id"] is None
-    assert client.get("/v1/intel").json() == []
-    assert client.get("/v1/intel/999").status_code == 404
-    assert client.put("/v1/intel/999/favorite?value=true").status_code == 404
-    assert client.delete("/v1/intel/999").status_code == 404
+    assert client.get("/v1/intel", headers=client.user).json() == []
+    assert client.get("/v1/intel/999", headers=client.user).status_code == 404
+    assert client.put("/v1/intel/999/favorite?value=true", headers=client.user).status_code == 404
+    assert client.delete("/v1/intel/999", headers=client.user).status_code == 404
 
 
 def test_intel_archive_upgrade_backfill_is_idempotent_and_does_not_resurrect_deleted(
@@ -378,10 +437,12 @@ def test_intel_archive_upgrade_backfill_is_idempotent_and_does_not_resurrect_del
     con = sqlite3.connect(path)
     con.row_factory = sqlite3.Row
     con.executescript("""
-        CREATE TABLE chats(id TEXT PRIMARY KEY, center TEXT, title TEXT, updated TEXT);
-        CREATE TABLE turns(id INTEGER PRIMARY KEY, chat_id TEXT, message TEXT, reply TEXT, created TEXT);
-        INSERT INTO chats VALUES ('intel', 'intel', 'question', '2026-01-01');
-        INSERT INTO chats VALUES ('interview', 'interview', 'question', '2026-01-01');
+        CREATE TABLE chats(id TEXT PRIMARY KEY, center TEXT, title TEXT, updated TEXT,
+            user_id TEXT NOT NULL DEFAULT 'local');
+        CREATE TABLE turns(id INTEGER PRIMARY KEY, chat_id TEXT, message TEXT, reply TEXT, created TEXT,
+            user_id TEXT NOT NULL DEFAULT 'local');
+        INSERT INTO chats VALUES ('intel', 'intel', 'question', '2026-01-01', 'local');
+        INSERT INTO chats VALUES ('interview', 'interview', 'question', '2026-01-01', 'local');
     """)
     grounded_reply = {
         "answer": "原文确认了报名时间 [1]。",
@@ -397,15 +458,15 @@ def test_intel_archive_upgrade_backfill_is_idempotent_and_does_not_resurrect_del
     }
     empty_reply = {"answer": "没有依据。", "context": {}, "results": []}
     con.execute(
-        "INSERT INTO turns VALUES (1,'intel','问题',?,'2026-01-01')",
+        "INSERT INTO turns VALUES (1,'intel','问题',?,'2026-01-01','local')",
         (json.dumps(grounded_reply),),
     )
     con.execute(
-        "INSERT INTO turns VALUES (2,'intel','没有命中',?,'2026-01-02')",
+        "INSERT INTO turns VALUES (2,'intel','没有命中',?,'2026-01-02','local')",
         (json.dumps(empty_reply),),
     )
     con.execute(
-        "INSERT INTO turns VALUES (3,'interview','面试回答',?,'2026-01-03')",
+        "INSERT INTO turns VALUES (3,'interview','面试回答',?,'2026-01-03','local')",
         (json.dumps(grounded_reply),),
     )
     con.commit()
@@ -472,7 +533,7 @@ def test_center_training_real_answers_only(client):
         "控制数据划分"
         in ask(client, "最近一次作答", center="growth")["reply"]["answer"]
     )
-    client.delete("/v1/chats/" + key)
+    client.delete("/v1/chats/" + key, headers=client.user)
     assert "没有" in ask(client, "我的表现", center="growth")["reply"]["answer"]
 
 
@@ -655,16 +716,16 @@ TEST_MODEL = "/v1/model/test"
 def test_saved_model_settings_take_effect_without_exposing_key(client, monkeypatch):
     import httpx
 
-    assert client.get(SETTINGS).json()["source"] == "none"
+    assert client.get(SETTINGS, headers=client.user).json()["source"] == "none"
     key = "demo-only-example-secret"
     form = {"endpoint": "https://models.example/v1/", "model": "demo", "api_key": key}
-    response = client.put(SETTINGS, json=form)
+    response = client.put(SETTINGS, json=form, headers=client.admin)
     assert (
         response.status_code == 200 and response.headers["cache-control"] == "no-store"
     )
     assert (
         response.json()
-        == client.get(SETTINGS).json()
+        == client.get(SETTINGS, headers=client.user).json()
         == {
             "source": "local",
             "enabled": True,
@@ -681,7 +742,7 @@ def test_saved_model_settings_take_effect_without_exposing_key(client, monkeypat
         assert key.encode() not in model_config.CONFIG_FILE.read_bytes()
     else:
         assert model_config.CONFIG_FILE.stat().st_mode & 0o077 == 0
-    assert client.get("/v1/studio").json()["model_enabled"]
+    assert client.get("/v1/studio", headers=client.user).json()["model_enabled"]
 
     form.update(
         endpoint="https://models.example",
@@ -690,7 +751,7 @@ def test_saved_model_settings_take_effect_without_exposing_key(client, monkeypat
         timeout=9,
         temperature=0,
     )
-    assert client.put(SETTINGS, json=form).json()["has_key"]
+    assert client.put(SETTINGS, json=form, headers=client.admin).json()["has_key"]
 
     def fake(url, **kwargs):
         assert url == "https://models.example/v1/chat/completions"
@@ -707,35 +768,44 @@ def test_saved_model_settings_take_effect_without_exposing_key(client, monkeypat
     monkeypatch.setattr(httpx, "post", fake)
     draft_id = intake(client).json()["id"]
     assert (
-        client.post(f"/v1/imports/{draft_id}/suggest").json()["items"][0]["topic"]
+        client.post(
+            f"/v1/imports/{draft_id}/suggest", headers=client.admin
+        ).json()["items"][0]["topic"]
         == "报到"
     )
     assert (
-        client.put(SETTINGS, json={**form, "api_key": "replacement"}).status_code == 200
+        client.put(
+            SETTINGS, json={**form, "api_key": "replacement"}, headers=client.admin
+        ).status_code
+        == 200
     )
     assert server.llm.settings().key == "replacement"
-    assert client.delete(SETTINGS).json()["source"] == "none"
+    assert client.delete(SETTINGS, headers=client.admin).json()["source"] == "none"
     assert (
         not model_config.CONFIG_FILE.exists()
-        and not client.get("/v1/studio").json()["model_enabled"]
+        and not client.get("/v1/studio", headers=client.user).json()["model_enabled"]
     )
 
 
 def test_model_keys_are_bound_to_the_service_address(client):
     form = {"endpoint": "https://a.example", "model": "one", "api_key": "private-value"}
-    assert client.put(SETTINGS, json=form).status_code == 200
+    assert client.put(SETTINGS, json=form, headers=client.admin).status_code == 200
     changed = {"endpoint": "https://b.example", "model": "two", "api_key": ""}
-    assert client.put(SETTINGS, json=changed).status_code == 422
-    assert client.post(TEST_MODEL, json=changed).status_code == 422
+    assert client.put(SETTINGS, json=changed, headers=client.admin).status_code == 422
+    assert client.post(TEST_MODEL, json=changed, headers=client.admin).status_code == 422
     assert (
         client.put(
-            SETTINGS, json={**changed, "endpoint": "https://a.example/other"}
+            SETTINGS,
+            json={**changed, "endpoint": "https://a.example/other"},
+            headers=client.admin,
         ).status_code
         == 422
     )
     assert server.llm.settings().key == "private-value"
     local = client.put(
-        SETTINGS, json={**changed, "endpoint": "http://127.0.0.1:11434"}
+        SETTINGS,
+        json={**changed, "endpoint": "http://127.0.0.1:11434"},
+        headers=client.admin,
     ).json()
     assert local["enabled"] and not local["has_key"] and not server.llm.settings().key
     assert local["endpoint"] == "http://127.0.0.1:11434/v1/chat/completions"
@@ -746,7 +816,7 @@ def test_connection_test_is_isolated_and_redacts_failures(client, monkeypatch):
 
     ask(client, "不要发送本段对话", online=False)
     original = {"endpoint": "http://localhost:11434", "model": "active"}
-    before = client.put(SETTINGS, json=original).json()
+    before = client.put(SETTINGS, json=original, headers=client.admin).json()
     candidate = {
         "endpoint": "https://b.example/v4",
         "model": "candidate",
@@ -777,12 +847,12 @@ def test_connection_test_is_isolated_and_redacts_failures(client, monkeypatch):
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake)
     for hint in ("认证失败", "超时", "JSON"):
-        r = client.post(TEST_MODEL, json=candidate)
+        r = client.post(TEST_MODEL, json=candidate, headers=client.admin)
         assert r.status_code == 502 and hint in r.text and "test-secret" not in r.text
-    assert client.post(TEST_MODEL, json=candidate).json() == {"ok": True}
+    assert client.post(TEST_MODEL, json=candidate, headers=client.admin).json() == {"ok": True}
     assert (
-        client.get(SETTINGS).json() == before
-        and len(client.get("/v1/chats").json()) == 1
+        client.get(SETTINGS, headers=client.user).json() == before
+        and len(client.get("/v1/chats", headers=client.user).json()) == 1
     )
 
 
@@ -804,12 +874,14 @@ def test_model_settings_validation_does_not_echo_input(client):
         {"api_key": "Bearer private-value"},
         {"extra": "private-value"},
     ):
-        response = client.put(SETTINGS, json={**form, **invalid})
+        response = client.put(SETTINGS, json={**form, **invalid}, headers=client.admin)
         assert response.status_code == 422 and "private-value" not in response.text
         assert response.headers["cache-control"] == "no-store"
     for origin in ["https://elsewhere.example", "http://localhost:9000"]:
         assert (
-            client.put(SETTINGS, json=form, headers={"origin": origin}).status_code
+            client.put(
+                SETTINGS, json=form, headers={**client.admin, "origin": origin}
+            ).status_code
             == 403
         )
     assert not model_config.CONFIG_FILE.exists()
@@ -819,19 +891,19 @@ def test_clear_restores_environment_and_invalid_file_fails_closed(client, monkey
     monkeypatch.setenv("PREPMATE_MODEL_BASE_URL", "https://a.example")
     monkeypatch.setenv("PREPMATE_MODEL_KEY", "environment-secret")
     monkeypatch.setenv("PREPMATE_MODEL", "env-model")
-    original = client.get(SETTINGS).json()
+    original = client.get(SETTINGS, headers=client.user).json()
     assert original["source"] == "env" and original["has_key"]
     assert "environment-secret" not in str(original)
     update = {"endpoint": original["endpoint"], "model": "local-model"}
-    assert client.put(SETTINGS, json=update).json()["source"] == "local"
+    assert client.put(SETTINGS, json=update, headers=client.admin).json()["source"] == "local"
     assert server.llm.settings().key == "environment-secret"
     assert server.llm.settings().api_key is None
     monkeypatch.setenv("PREPMATE_MODEL_KEY", "rotated")
     assert server.llm.settings().key == "rotated"
     model_config.CONFIG_FILE.write_bytes(b"invalid data")
-    assert client.get(SETTINGS).json()["source"] == "invalid"
+    assert client.get(SETTINGS, headers=client.user).json()["source"] == "invalid"
     assert not server.llm.configured()
-    assert client.delete(SETTINGS).json() == original
+    assert client.delete(SETTINGS, headers=client.admin).json() == original
     assert server.llm.settings().model == "env-model"
 
 
@@ -844,7 +916,7 @@ def test_search_key_ui_api_is_separate_encrypted_and_takes_effect(client, monkey
 
     import live
 
-    assert client.get(SEARCH_SETTINGS).json() == {
+    assert client.get(SEARCH_SETTINGS, headers=client.user).json() == {
         "source": "none",
         "enabled": False,
         "has_key": False,
@@ -852,7 +924,7 @@ def test_search_key_ui_api_is_separate_encrypted_and_takes_effect(client, monkey
     }
     key = "search-demo-secret"
     form = {"api_key": key}
-    response = client.put(SEARCH_SETTINGS, json=form)
+    response = client.put(SEARCH_SETTINGS, json=form, headers=client.admin)
     assert (
         response.status_code == 200 and response.headers["cache-control"] == "no-store"
     )
@@ -863,7 +935,7 @@ def test_search_key_ui_api_is_separate_encrypted_and_takes_effect(client, monkey
         "provider": "Tavily",
     }
     assert key not in response.text and key not in str(
-        client.get(SEARCH_SETTINGS).json()
+        client.get(SEARCH_SETTINGS, headers=client.user).json()
     )
     if os.name == "nt":
         assert key.encode() not in search_config.CONFIG_FILE.read_bytes()
@@ -881,10 +953,10 @@ def test_search_key_ui_api_is_separate_encrypted_and_takes_effect(client, monkey
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     test_form = {"api_key": "candidate-key"}
-    failed = client.post(SEARCH_TEST, json=test_form)
+    failed = client.post(SEARCH_TEST, json=test_form, headers=client.admin)
     assert failed.status_code == 502 and "candidate-key" not in failed.text
     assert "search-demo-secret" not in failed.text and search_config.current()[0] == key
-    assert client.post(SEARCH_TEST, json=test_form).json() == {"ok": True}
+    assert client.post(SEARCH_TEST, json=test_form, headers=client.admin).json() == {"ok": True}
     assert calls[0][0] == "https://api.tavily.com/search"
     assert calls[0][1]["Authorization"] == "Bearer candidate-key"
     assert calls[0][2] == {
@@ -941,13 +1013,13 @@ def test_search_key_ui_api_is_separate_encrypted_and_takes_effect(client, monkey
         )
     ]
 
-    assert client.delete(SEARCH_SETTINGS).json()["provider"] == "Bing RSS"
+    assert client.delete(SEARCH_SETTINGS, headers=client.admin).json()["provider"] == "Bing RSS"
     assert not search_config.CONFIG_FILE.exists()
 
 
 def test_search_key_environment_fallback_and_redacted_validation(client, monkeypatch):
     monkeypatch.setenv("PREPMATE_SEARCH_KEY", "environment-search-key")
-    status = client.get(SEARCH_SETTINGS)
+    status = client.get(SEARCH_SETTINGS, headers=client.user)
     assert status.json() == {
         "source": "env",
         "enabled": True,
@@ -955,22 +1027,31 @@ def test_search_key_environment_fallback_and_redacted_validation(client, monkeyp
         "provider": "Tavily",
     }
     assert "environment-search-key" not in status.text
-    assert client.put(SEARCH_SETTINGS, json={"api_key": ""}).json() == status.json()
+    assert (
+        client.put(SEARCH_SETTINGS, json={"api_key": ""}, headers=client.admin).json()
+        == status.json()
+    )
     invalid = client.put(
-        SEARCH_SETTINGS, json={"api_key": "Bearer environment-search-key"}
+        SEARCH_SETTINGS,
+        json={"api_key": "Bearer environment-search-key"},
+        headers=client.admin,
     )
     assert invalid.status_code == 422 and "environment-search-key" not in invalid.text
     assert invalid.headers["cache-control"] == "no-store"
     assert (
         client.put(
-            SEARCH_SETTINGS, json={"api_key": ["environment-search-key"]}
+            SEARCH_SETTINGS,
+            json={"api_key": ["environment-search-key"]},
+            headers=client.admin,
         ).status_code
         == 422
     )
     assert (
         "environment-search-key"
         not in client.put(
-            SEARCH_SETTINGS, json={"api_key": ["environment-search-key"]}
+            SEARCH_SETTINGS,
+            json={"api_key": ["environment-search-key"]},
+            headers=client.admin,
         ).text
     )
-    assert client.delete(SEARCH_SETTINGS).json()["source"] == "env"
+    assert client.delete(SEARCH_SETTINGS, headers=client.admin).json()["source"] == "env"

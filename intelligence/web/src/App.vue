@@ -28,9 +28,12 @@ import {
   Star,
 } from '@element-plus/icons-vue'
 import { api, message } from './api'
+import { auth, logout, restoreSession } from './auth'
 import type { Center, Conversation, ConversationDetail, Turn, Studio } from './conversation'
 import ImportPanel from './ImportPanel.vue'
 import ModelSettings from './ModelSettings.vue'
+import VoiceSettings from './VoiceSettings.vue'
+import LoginPanel from './LoginPanel.vue'
 import EvidenceCard from './EvidenceCard.vue'
 import Campus from './Campus.vue'
 import Logo from './Logo.vue'
@@ -101,7 +104,11 @@ const room = computed(() => rooms[center.value])
 const welcome = computed(() => !room.value.turns.length && !room.value.pending && !room.value.failed)
 const history = ref<Conversation[]>([])
 const studio = ref<Studio>({ drafts: [], done: [], model_enabled: false })
+const voiceEnabled = ref(false)
 const modelPanel = ref(false)
+const voicePanel = ref(false)
+const loginPanel = ref(false)
+const currentUser = computed(() => auth.current?.user ?? null)
 const archivePanel = ref(false)
 const archiveItemId = ref<number>()
 const panel = ref(false),
@@ -148,6 +155,7 @@ function start(id: Center = center.value) {
   focusEditor()
 }
 async function refreshHistory() {
+  if (!currentUser.value) return
   try {
     history.value = await api<Conversation[]>('/chats')
   } catch (e) {
@@ -155,10 +163,20 @@ async function refreshHistory() {
   }
 }
 async function refreshStudio() {
+  if (!currentUser.value) return
   try {
     studio.value = await api<Studio>('/studio')
   } catch (e) {
     ElMessage.warning('资料状态加载失败：' + message(e))
+  }
+}
+async function refreshVoice() {
+  // 语音设置接口需要登录（JWT）；登录页未上线前静默保持“未配置”，打开语音设置页会显示具体原因。
+  try {
+    const settings = await api<{ enabled: boolean }>('/voice/settings')
+    voiceEnabled.value = settings.enabled
+  } catch {
+    voiceEnabled.value = false
   }
 }
 async function openChat(c: Conversation) {
@@ -204,14 +222,31 @@ async function remove(c: Conversation) {
 }
 function openStudio() {
   closeMobile()
+  if (!currentUser.value) { loginPanel.value = true; return }
   panel.value = true
   refreshStudio()
 }
 function openModelSettings() {
   closeMobile()
+  if (!currentUser.value) { loginPanel.value = true; return }
   modelPanel.value = true
 }
+function openVoiceSettings() {
+  closeMobile()
+  if (!currentUser.value) { loginPanel.value = true; return }
+  voicePanel.value = true
+}
+function openLogin() {
+  closeMobile()
+  loginPanel.value = true
+}
+function doLogout() {
+  logout()
+  refreshVoice()
+  ElMessage.success('已退出登录')
+}
 function openArchive(itemId?: number) {
+  if (!currentUser.value) { loginPanel.value = true; closeMobile(); return }
   archiveItemId.value = itemId
   archivePanel.value = true
   closeMobile()
@@ -293,11 +328,26 @@ watch(
   { immediate: true },
 )
 onMounted(() => {
-  refreshHistory()
-  refreshStudio()
+  // 全部功能强制登录：先恢复登录态，再加载个人数据；未登录直接弹出登录/注册面板。
+  restoreSession().then(() => {
+    if (!currentUser.value) {
+      loginPanel.value = true
+    } else {
+      refreshHistory()
+      refreshStudio()
+    }
+    refreshVoice()
+  })
   resizeInput()
   narrow.addEventListener('change', resizeSidebar)
 })
+function onAuthChanged() {
+  refreshVoice()
+  if (currentUser.value) {
+    refreshHistory()
+    refreshStudio()
+  }
+}
 onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
 </script>
 
@@ -348,12 +398,26 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
             {{ studio.model_enabled ? '已配置' : '未配置' }}
           </span>
         </button>
+        <button class="manage" @click="openVoiceSettings" aria-haspopup="dialog">
+          <Microphone />语音设置
+          <span :class="{ inactive: !voiceEnabled }">
+            {{ voiceEnabled ? '已配置' : '未配置' }}
+          </span>
+        </button>
+        <button v-if="!currentUser" class="manage" @click="openLogin" aria-haspopup="dialog">
+          <User />登录 / 注册
+        </button>
+        <button v-else class="manage" @click="doLogout" aria-haspopup="dialog">
+          <User />退出登录
+        </button>
         <div class="profile">
-          <span class="profile-icon"><User /></span><span>本地用户<small>对话保存在本机</small></span>
+          <span class="profile-icon"><User /></span>
+          <span v-if="currentUser">{{ currentUser.username }}<small>已登录 · 语音与训练记录按账号保存</small></span>
+          <span v-else>未登录<small>登录后使用全部功能</small></span>
         </div>
       </div>
     </aside>
-    <main>
+    <main v-if="currentUser">
       <header class="top">
         <button
           v-if="!sidebar"
@@ -547,7 +611,17 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
       </section>
       <footer>{{ mode.tip }}</footer>
     </main>
-    <ModelSettings v-model="modelPanel" @changed="refreshStudio" />
+    <section v-else class="lock-screen">
+      <div class="hero">
+        <Campus />
+        <h1>PrepMate · 智面</h1>
+        <p>登录后使用情报中心、面试训练与个人成长中心。语音与训练记录按账号保存。</p>
+        <button class="primary" @click="openLogin">登录 / 注册</button>
+      </div>
+    </section>
+    <ModelSettings v-model="modelPanel" @changed="refreshStudio" @need-login="openLogin" />
+    <VoiceSettings v-model="voicePanel" @changed="refreshVoice" @need-login="openLogin" />
+    <LoginPanel v-model="loginPanel" @changed="onAuthChanged" />
     <IntelLibrary v-model="archivePanel" :initial-id="archiveItemId" />
     <ImportPanel
       v-model="panel"

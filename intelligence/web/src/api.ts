@@ -44,16 +44,67 @@ export interface Library {
   done: string[]
   model_enabled: boolean
 }
+
+/** 登录态在 localStorage 的存储键（值为 JSON：{ token, user, expires_at }）。 */
+export const TOKEN_KEY = 'prepmate_token'
+
+/** 认证请求收到 401 时的全局清理钩子（auth.ts 注册：静默清除登录态）。 */
+let unauthorizedHandler: (() => void) | undefined
+export function onUnauthorized(handler: () => void) {
+  unauthorizedHandler = handler
+}
+
+function bearerToken(): string {
+  try {
+    const raw = localStorage.getItem(TOKEN_KEY)
+    if (!raw) return ''
+    const session = JSON.parse(raw) as { token?: unknown }
+    return typeof session.token === 'string' ? session.token : ''
+  } catch {
+    return ''
+  }
+}
+
+/** 后端错误统一为中文消息；422 校验错误的 detail 是数组，取各条 msg 拼接。 */
+function detailText(data: unknown): string {
+  const detail = (data as { detail?: unknown } | null)?.detail
+  if (typeof detail === 'string' && detail) return detail
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) =>
+        item && typeof (item as { msg?: unknown }).msg === 'string'
+          ? (item as { msg: string }).msg
+          : '',
+      )
+      .filter(Boolean)
+    if (parts.length) return parts.join('；')
+  }
+  return '请核对必填项和输入长度'
+}
+
 export async function api<T>(path: string, method = 'GET', payload?: object, signal?: AbortSignal): Promise<T> {
   const form = payload instanceof FormData
+  const headers: Record<string, string> = {}
+  if (payload && !form) headers['content-type'] = 'application/json'
+  // 统一附加 Bearer Token；登录/注册本身不需要也不应携带旧 Token。
+  const token = bearerToken()
+  if (token && !path.startsWith('/auth/login') && !path.startsWith('/auth/register')) {
+    headers['authorization'] = 'Bearer ' + token
+  }
   const response = await fetch('/v1' + path, {
     method,
     signal,
-    headers: payload && !form ? { 'content-type': 'application/json' } : {},
+    headers,
     body: form ? payload : payload ? JSON.stringify(payload) : undefined,
   })
   const data = await response.json()
-  if (!response.ok) throw Error(typeof data.detail === 'string' ? data.detail : '请核对必填项和输入长度')
+  if (!response.ok) {
+    // 带 Token 的请求被 401：登录态已失效，交给全局钩子清理（登录接口自身的 401 除外，那是密码错误）。
+    if (response.status === 401 && token && !path.startsWith('/auth/login')) {
+      unauthorizedHandler?.()
+    }
+    throw Error(detailText(data))
+  }
   return data
 }
 export const message = (reason: unknown) =>
