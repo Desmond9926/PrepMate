@@ -8,6 +8,7 @@ import sqlite3
 import time
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
+from collections import OrderedDict
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated
@@ -109,8 +110,8 @@ async def lifespan(app):
         """)
         schema.migrate(con, db_path=DB if had_data else None)
         archive.initialize(con)
-    async with growth_dashboard.worker():
-        yield
+    async with llm.model_connections() as model_client, growth_dashboard.worker():
+        yield {"model_client": model_client}
 
 
 app = FastAPI(title="PrepMate · 智面", lifespan=lifespan)
@@ -144,7 +145,7 @@ def _is_loopback_client(request: Request) -> bool:
 @app.middleware("http")
 async def local_only(request: Request, call_next):
     origin = request.headers.get("origin")
-    if request.url.path.startswith(("/v1/model/", "/v1/search/")):
+    if request.url.path.startswith(("/v1/model/", "/v1/search/", "/v1/voice/settings")):
         # Only the local UI (including the Vite same-origin proxy) may manage credentials.
         if not _is_loopback_client(request) or (
             origin and origin != str(request.base_url).rstrip("/")
@@ -187,8 +188,13 @@ logger = logging.getLogger("prepmate")
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
     started = time.perf_counter()
-    response = await call_next(request)
+    with llm.use_model_connections(getattr(request.state, "model_client", None)):
+        response = await call_next(request)
     elapsed = (time.perf_counter() - started) * 1000
+    response.headers["Server-Timing"] = f"app;dur={elapsed:.1f}"
+    if elapsed >= 1000:
+        route = request.scope.get("route")
+        logger.warning("慢请求 %s %s %.0fms", request.method, getattr(route, "path", "-"), elapsed)
     logger.info(
         "%s %s -> %s (%.0fms)",
         request.method,
@@ -201,7 +207,7 @@ async def log_requests(request: Request, call_next):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    if request.url.path.startswith(("/v1/model/", "/v1/search/")):
+    if request.url.path.startswith(("/v1/model/", "/v1/search/", "/v1/voice/settings")):
         # FastAPI's default error may include the entire submitted body, including secrets.
         return JSONResponse(
             {"detail": "请检查服务地址、模型名称、密钥和参数格式。"}, status_code=422
@@ -482,7 +488,6 @@ def candidate(form: model_config.Settings) -> model_config.Settings:
 
 @app.put("/v1/model/settings")
 def save_model_settings(form: model_config.Settings, user: dict = Depends(get_current_user)):
-    require_admin(user)
     config = candidate(form)
     try:
         model_config.save(config)
@@ -495,7 +500,6 @@ def save_model_settings(form: model_config.Settings, user: dict = Depends(get_cu
 
 @app.delete("/v1/model/settings")
 def clear_model_settings(user: dict = Depends(get_current_user)):
-    require_admin(user)
     try:
         model_config.clear()
     except OSError:
@@ -507,15 +511,17 @@ def clear_model_settings(user: dict = Depends(get_current_user)):
 
 @app.post("/v1/model/test")
 async def test_model_connection(form: model_config.Settings, user: dict = Depends(get_current_user)):
-    require_admin(user)
     config = candidate(form)
     try:
-        result = await llm.json_async(
-            [{"role": "user", "content": '请只返回这个 JSON 对象：{"ok":true}'}],
-            config=config,
-        )
+        async with asyncio.timeout(min(config.timeout, 15)):
+            result = await llm.json_async(
+                [{"role": "user", "content": '请只返回这个 JSON 对象：{"ok":true}'}],
+                config=config,
+            )
         if result.get("ok") is not True:
             raise llm.ModelError("unexpected test reply")
+    except TimeoutError:
+        raise HTTPException(504, "模型连接测试超时，请检查网络或稍后重试。") from None
     except llm.ModelError as err:
         raise HTTPException(502, err.connection_hint()) from None
     return {"ok": True}
@@ -535,7 +541,6 @@ def search_candidate(form: search_config.SearchForm) -> tuple[str, str]:
 
 @app.put("/v1/search/settings")
 def save_search_settings(form: search_config.SearchForm, user: dict = Depends(get_current_user)):
-    require_admin(user)
     key, source = search_candidate(form)
     if source == "entered":
         try:
@@ -549,7 +554,6 @@ def save_search_settings(form: search_config.SearchForm, user: dict = Depends(ge
 
 @app.delete("/v1/search/settings")
 def clear_search_settings(user: dict = Depends(get_current_user)):
-    require_admin(user)
     try:
         search_config.clear()
     except OSError:
@@ -561,7 +565,6 @@ def clear_search_settings(user: dict = Depends(get_current_user)):
 
 @app.post("/v1/search/test")
 async def test_search_connection(form: search_config.SearchForm, user: dict = Depends(get_current_user)):
-    require_admin(user)
     key, _ = search_candidate(form)
     try:
         async with httpx.AsyncClient(timeout=12) as client:
@@ -782,12 +785,16 @@ async def converse(req: chat.ChatRequest, user: dict = Depends(get_current_user)
     return await _submit(req, user)
 
 
+_parsed_interview_attachments = OrderedDict()
+
+
 @app.post("/v1/chat/attachment")
 async def converse_file(
     file: Annotated[UploadFile, File()],
     center: Annotated[str, Form()],
     message: Annotated[str, Form(max_length=2000)] = "",
     chat_id: Annotated[str | None, Form(max_length=50)] = None,
+    interview_mode: Annotated[chat.InterviewMode | None, Form()] = None,
     user: dict = Depends(get_current_user),
 ):
     if center not in ("intel", "interview"):
@@ -797,28 +804,47 @@ async def converse_file(
         raise HTTPException(422, "请核对文件名（最多 250 个字符）")
     raw = await file.read(intake.MAX_BYTES + 1)
     try:
-        content, image = await asyncio.to_thread(chat_attachments.parse, name, raw)
+        if center == "interview":
+            key = (str(DB), user["id"], name, sha256(raw).hexdigest())
+            cached = _parsed_interview_attachments.pop(key, None)
+            if cached is None:
+                cached = await asyncio.to_thread(chat_attachments.parse, name, raw)
+            content, image = cached
+            if not image:
+                _parsed_interview_attachments[key] = cached
+                while len(_parsed_interview_attachments) > 12:
+                    _parsed_interview_attachments.popitem(last=False)
+        else:
+            content, image = await asyncio.to_thread(chat_attachments.parse, name, raw)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     default = "请概括附件要点" if center == "intel" else "根据附件开始科研面试"
-    req = chat.ChatRequest(center=center, chat_id=chat_id, message=message.strip() or default, online=False)
+    req = chat.ChatRequest(center=center, chat_id=chat_id, message=message.strip() or default, online=False, interview_mode=interview_mode)
     return await _submit(req, user, (name, content, image))
 
 
-async def _submit(req, user, attachment=None):
+@app.post("/v1/chat/voice")
+async def voice_message(chat_id: Annotated[str, Form(min_length=1, max_length=50)],
+                        question_id: Annotated[str, Form(min_length=1, max_length=100)],
+                        file: UploadFile, user: dict = Depends(get_current_user)):
+    req = chat.ChatRequest(center="interview", chat_id=chat_id, message="语音回答", online=False)
+    return await _submit(req, user, recording=(question_id, file))
+
+
+async def _submit(req, user, attachment=None, recording=None):
     if req.center != "interview" or not req.chat_id:
-        return await _converse(req, user, attachment)
+        return await _converse(req, user, attachment, recording)
     # 同一场次只允许一个在途提交，避免重复写入或重复调用模型。
     if req.chat_id in _pending_interviews:
         raise errors.Conflict("该面试正在处理上一条消息，请稍后打开对话")
     _pending_interviews.add(req.chat_id)
     try:
-        return await _converse(req, user, attachment)
+        return await _converse(req, user, attachment, recording)
     finally:
         _pending_interviews.discard(req.chat_id)
 
 
-async def _converse(req, user, attachment=None):
+async def _converse(req, user, attachment=None, recording=None):
     text = req.message.strip()
     if not text:
         raise HTTPException(422, "请输入问题")
@@ -835,7 +861,12 @@ async def _converse(req, user, attachment=None):
             ).fetchone()
             if last:
                 previous = json.loads(last["reply"])["context"]
-    if attachment:
+    if recording:
+        question_id, file = recording
+        if previous.get("stage") != "answer" or previous.get("question_id") != question_id:
+            raise errors.Conflict("当前题目已更新，请重新打开面试")
+        answer = await interview_chat.voice_reply(previous, user, file)
+    elif attachment:
         name, content, image = attachment
         if not llm.configured():
             raise HTTPException(422, "附件分析需要先配置文本模型")
@@ -856,12 +887,12 @@ async def _converse(req, user, attachment=None):
                 )
                 if content.rstrip("。") == "无可读内容" or len(content) > 16000:
                     raise HTTPException(422, "无法提取合适的材料，请上传更清晰的局部截图")
-            answer = await interview_chat.respond(text, previous, user, attachment=(name, content))
+            answer = await interview_chat.respond(text, previous, user, attachment=(name, content), interview_mode=req.interview_mode)
         answer["attachment"] = name
     elif req.center == "intel":
         answer = await chat.intelligence(req, previous, latest_sources())
     elif req.center == "interview":
-        answer = await interview_chat.respond(text, previous, user)
+        answer = await interview_chat.respond(text, previous, user, interview_mode=req.interview_mode)
     elif text in {"科研面试报告", "生成科研面试报告", "查看科研面试报告"}:
         answer = await interview_chat.research_report(user)
     else:

@@ -10,7 +10,12 @@
 - 学生端只返回问题本身，不返回 intent/criteria（设计文档：前端仅显示下一问）。
 """
 
+import asyncio
+from collections import OrderedDict
+from hashlib import sha256
 import json
+import logging
+import time
 import uuid
 from datetime import UTC, datetime
 
@@ -19,6 +24,7 @@ from pydantic import BaseModel, Field
 
 import app_config
 import db
+import llm
 import prompts
 import sessions
 from auth import get_current_user
@@ -33,10 +39,63 @@ def now():
 
 
 async def _call_prompt(key, variables) -> prompts.Outcome:
+    started = time.perf_counter()
     try:
-        return await prompts.call(key, variables)
+        async with asyncio.timeout(25 if key == "P11" else 45):
+            return await prompts.call(key, variables)
+    except TimeoutError:
+        raise ExternalServiceError("模型生成超时，请重试。若反复超时，请在模型设置中测试连接") from None
     except prompts.PromptError as err:
         raise ExternalServiceError(str(err)) from None
+    finally:
+        elapsed = time.perf_counter() - started
+        if elapsed >= 1:
+            logging.getLogger(__name__).warning("面试模型 %s 耗时 %.2fs", key, elapsed)
+
+
+# Keep a small, process-local cache for rehearsals of the same project.
+_rehearsal_results = OrderedDict()
+_REHEARSAL_LIMIT = 24
+_REHEARSAL_TTL = 3600
+
+
+def _replace_ids(value, mapping):
+    if isinstance(value, str):
+        return mapping.get(value, value)
+    if isinstance(value, list):
+        return [_replace_ids(item, mapping) for item in value]
+    if isinstance(value, dict):
+        return {key: _replace_ids(item, mapping) for key, item in value.items()}
+    return value
+
+
+async def _rehearsal_prompt(key, variables, user, identifiers):
+    config = llm.settings()
+    if config is None:
+        return await _call_prompt(key, variables)
+    spec = prompts.get(key)
+    aliases = {identifier: f"rehearsal-id-{i}" for i, identifier in enumerate(dict.fromkeys(identifiers))}
+    normalized = _replace_ids(variables, aliases)
+    config_fingerprint = sha256(json.dumps(
+        [config.endpoint, config.model, config.temperature, config.key], ensure_ascii=False,
+    ).encode()).hexdigest()
+    fingerprint = sha256(json.dumps(
+        [str(app_config.db_path()), user["id"], key, spec.version, config_fingerprint, normalized],
+        ensure_ascii=False, sort_keys=True,
+    ).encode()).hexdigest()
+    cached = _rehearsal_results.pop(fingerprint, None)
+    if cached and time.monotonic() - cached[0] < _REHEARSAL_TTL:
+        _rehearsal_results[fingerprint] = cached
+        restored = _replace_ids(cached[1], {alias: real for real, alias in aliases.items()})
+        logging.getLogger(__name__).info("科研面试 %s 复用已校验结果", key)
+        return prompts.Outcome(data=spec.output_model.model_validate(restored), version=cached[2])
+    outcome = await _call_prompt(key, variables)
+    if not outcome.retried:
+        payload = _replace_ids(outcome.data.model_dump(mode="json"), aliases)
+        _rehearsal_results[fingerprint] = (time.monotonic(), payload, outcome.version)
+        while len(_rehearsal_results) > _REHEARSAL_LIMIT:
+            _rehearsal_results.popitem(last=False)
+    return outcome
 
 
 def _project_sources(con, project_id) -> list[dict]:
@@ -99,17 +158,19 @@ async def _first_question(con, session, project, user, sources, turns):
     if not unused:
         raise Conflict("请先分析项目追问点（或所有考点均已考查）")
     asked = [t["question"] for t in turns if t["parent_id"] is None]
-    outcome = await _call_prompt(
-        "P03",
-        {
-            "project": profile,
-            "points": [_point_payload(p) for p in points],
-            "references": [],
-            "mentor_sources": [],
-            "asked": asked,
-            "mode": session["mode"],
-        },
-    )
+    variables = {
+        "project": profile,
+        "points": [_point_payload(p) for p in unused],
+        "references": [],
+        "mentor_sources": [],
+        "asked": asked,
+        "mode": session["mode"],
+    }
+    if turns:
+        outcome = await _call_prompt("P03", variables)
+    else:
+        ids = [source["source_id"] for source in sources] + [p["public_id"] for p in unused]
+        outcome = await _rehearsal_prompt("P03", variables, user, ids)
     data = outcome.data
     known_ids = {p["public_id"] for p in points}
     chosen_point_id = data.point_id if data.point_id in known_ids - used_point_ids else unused[0]["public_id"]
@@ -150,13 +211,13 @@ async def build_profile(public_id: str, user: dict = Depends(get_current_user)):
         old_profile = json.loads(project["profile"]) if project["profile"] else None
         if not sources:
             raise InvalidInput("请先上传项目材料，再建立项目档案")
-        outcome = await _call_prompt(
+        outcome = await _rehearsal_prompt(
             "P01",
             {
                 "sources": sources,
                 "confirmed_facts": confirmed_facts,
                 "old_profile": old_profile,
-            },
+            }, user, [s[field] for s in sources for field in ("source_id", "document_id")],
         )
         profile = outcome.data.model_dump(mode="json")
         con.execute(
@@ -195,7 +256,7 @@ async def build_points(public_id: str, user: dict = Depends(get_current_user)):
             "SELECT target FROM profiles WHERE user_id=?", (user["id"],)
         ).fetchone()
         target = json.loads(target_row["target"]) if target_row and target_row["target"] else None
-        outcome = await _call_prompt(
+        outcome = await _rehearsal_prompt(
             "P02",
             {
                 "project": profile,
@@ -203,7 +264,7 @@ async def build_points(public_id: str, user: dict = Depends(get_current_user)):
                 "weaknesses": weaknesses,
                 "target": target,
                 "limit": app_config.POINTS_LIMIT,
-            },
+            }, user, [s[field] for s in sources for field in ("source_id", "document_id")],
         )
         con.execute("DELETE FROM points WHERE project_id=?", (project["id"],))
         created = []
@@ -246,7 +307,7 @@ async def next_step(
     public_id: str, form: NextForm, user: dict = Depends(get_current_user)
 ):
     """统一编排面试下一步：按场次模块分发（科研/专业知识/英语/综合素质）。学生端只返回问题。"""
-    with db.connect() as con:
+    with db.interview_step() as con:
         session = sessions.get_session(con, public_id, user)
         if session["status"] == "completed":
             raise Conflict("面试场次已结束")
@@ -315,6 +376,12 @@ async def _research_next(con, session, user, turns, form: NextForm):
         if session["mode"] == "压力"
         else None
     )
+    # Prefer passages linked to this question, with a fallback for legacy rows.
+    source_ids = set(json.loads(main["source_ids"] or "[]"))
+    linked = [source for source in sources if source["source_id"] in source_ids]
+    # Other passages can establish whether a statement is grounded, so include
+    # them whenever the linked set cannot be resolved in the current version.
+    scoped_sources = linked if linked and len(linked) == len(source_ids) else sources
     outcome = await _call_prompt(
         "P04",
         {
@@ -333,7 +400,7 @@ async def _research_next(con, session, user, turns, form: NextForm):
                 }
                 for t in chain_turns
             ],
-            "sources": sources,
+            "sources": scoped_sources,
             "used": used,
             "max_followups": max_followups,
             "seconds_left": seconds,
@@ -344,7 +411,7 @@ async def _research_next(con, session, user, turns, form: NextForm):
     )
     data = outcome.data
     # P04 的暂时判断随本轮问答落库（供 P05 评分与 P06 诊断流程引用，不直接更新长期能力）
-    con.execute(
+    con.defer(
         "UPDATE session_turns SET analysis=? WHERE id=?",
         (json.dumps(data.model_dump(mode="json"), ensure_ascii=False), last["id"]),
     )

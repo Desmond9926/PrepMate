@@ -27,7 +27,8 @@ def _state(con, session) -> dict:
 
 
 def _save(con, session, state):
-    con.execute(
+    save = getattr(con, "defer", con.execute)
+    save(
         "UPDATE sessions SET pressure_events_json=? WHERE id=?",
         (json.dumps(state, ensure_ascii=False), session["id"]),
     )

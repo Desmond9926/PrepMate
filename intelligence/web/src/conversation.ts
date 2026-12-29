@@ -25,7 +25,9 @@ export interface Answer {
   actions: string[]
   results: Evidence[]
   attachment?: string
-  context?: { completed_session?: string; stage?: string; round?: number }
+  context?: { session_id?: string; question_id?: string; completed_session?: string; stage?: string; round?: number }
+  practice_phrase?: string
+  voice?: { id: string; duration: number; tips?: string[]; english?: boolean; blob?: Blob }
   feedback?: string
   finished?: boolean
   train?: boolean

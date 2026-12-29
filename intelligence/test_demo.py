@@ -581,6 +581,7 @@ def test_search_provider_only_gets_structured_query(monkeypatch):
 
     class FakeSearch:
         async def get(self, url, params):
+            assert url == "https://www.bing.com/search"
             assert "个人陈述" not in params["q"] and "示范大学" in params["q"]
             return self
 
@@ -825,8 +826,8 @@ def test_connection_test_is_isolated_and_redacts_failures(client, monkeypatch):
     }
     calls = []
 
-    async def fake(self, url, *, headers, json):
-        assert url == "https://b.example/v4/chat/completions" and self.timeout.read == 7
+    async def fake(self, url, *, headers, json, timeout=None):
+        assert url == "https://b.example/v4/chat/completions" and timeout == 7
         assert headers["authorization"] == "Bearer test-secret"
         assert json["model"] == "candidate" and len(json["messages"]) == 1
         assert "不要发送本段对话" not in str(json) and "test-secret" not in str(json)

@@ -146,6 +146,7 @@ register(
             '"audio_evidence": {{audio_evidence}}, "hint_used": {{hint_used}}, '
             '"seconds_left": {{seconds_left}}, "mode": {{mode}}, "skip": {{skip}}, '
             '"pressure_event": {{pressure_event}}} '
+            "若提供音频统计，只按实测停顿和音高给出练习建议。pronunciation 为空时不得推测具体发音错误，停顿不等于能力不足。"
             "pressure_event 由后端随机调度：interrupt=随机中途打断（可重述或收紧问题），"
             "silence=随机短暂停顿或沉默；为 null 时不得自行虚构打断或沉默。"
         ),

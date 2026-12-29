@@ -13,11 +13,15 @@ import live
 import llm
 
 
+InterviewMode = Literal["标准", "压力"]
+
+
 class ChatRequest(BaseModel):
     center: Literal["intel", "interview", "growth"] = "intel"
     message: str = Field(min_length=1, max_length=2000)
     chat_id: str | None = Field(default=None, max_length=50)
     online: bool = True
+    interview_mode: InterviewMode | None = None
 
 
 MODEL_TOPICS = {
@@ -164,7 +168,14 @@ def merge_model_intent(ctx, model_ctx, message, previous):
 
 async def understand_with_model(message, previous, known):
     ctx = understand(message, previous, known)
-    model_ctx = await model_intent(message, previous, known)
+    # 有明确学校的查询已有规则结果，避免辅助意图识别拖住检索。
+    if ctx.get("school"):
+        try:
+            model_ctx = await asyncio.wait_for(model_intent(message, previous, known), timeout=3)
+        except TimeoutError:
+            model_ctx = {}
+    else:
+        model_ctx = await model_intent(message, previous, known)
     return merge_model_intent(ctx, model_ctx, message, previous), bool(model_ctx)
 
 
@@ -522,7 +533,7 @@ async def intelligence(req, previous, sources):
     )
     heading = label + " · " + topic
     note = {
-        "unavailable": "本次未能读取官网，不能据此判断政策是否发布。",
+        "unavailable": "本次未能读取官网，不能据此判断政策是否发布。请检查网络，或在「模型设置 → 联网搜索」中配置或测试 Tavily。",
         "empty": "本次在可访问的招生页面中未找到匹配通知。",
         "off": "本次仅查询本地已审核的资料。",
         "ok": "",

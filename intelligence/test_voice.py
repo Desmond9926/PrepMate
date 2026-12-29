@@ -136,7 +136,7 @@ def test_voice_settings_independent_and_key_never_leaks(client, tmp_path, monkey
         __import__("model_config"), "CONFIG_FILE", tmp_path / "config" / "model.dat"
     )
     headers = make_user(client, "alice")
-    # 语音/模型配置写操作仅限管理员：先把 alice 提升为 admin（经运维脚本同一入口）。
+    # 用管理员账号验证本机默认配置的加密存储。
     import auth as authmod
     import db as dbmod
 
@@ -1189,3 +1189,16 @@ def test_real_e2e_english_module(client, monkeypatch):
     step = client.post(f"/v1/sessions/{sid}/next", json={}, headers=headers)
     assert step.status_code == 200, step.text
     assert step.json()["action"] in ("followup", "switch", "end")
+
+
+def test_draft_recording(client, monkeypatch):
+    assert client.post("/v1/voice/transcribe").status_code == 401
+    headers = make_user(client, "speaker")
+    class TestASR:
+        def transcribe(self, name, data):
+            assert name == "draft.wav" and data.startswith(b"RIFF")
+            return {"text": " 测试转写 "}
+
+    monkeypatch.setattr(voice, "asr_provider", TestASR)
+    r = client.post("/v1/voice/transcribe", files={"file": ("a.wav", make_wav())}, headers=headers)
+    assert r.json() == {"original_text": "测试转写"}

@@ -159,6 +159,8 @@ def test_document_interview(client, monkeypatch):
     assert '实验训练' in review['reply']['answer']
     fake = EnglishFake()
     monkeypatch.setattr(prompts, 'call', fake)
+    repeat = upload(client, 'interview', key=review['chat_id']).json()
+    assert repeat['reply']['answer'] == review['reply']['answer'] and not fake.calls
     first = upload(client, 'interview', '开始英语面试').json()
     assert '实验训练' in str(fake.calls)
     assert upload(client, 'interview', key=first['chat_id']).status_code == 422
@@ -195,3 +197,22 @@ def test_image_chat(client, monkeypatch):
     monkeypatch.setattr(llm, 'json_async', no_vision)
     failure = upload(client, 'intel', name='图.png', raw=buf.getvalue())
     assert failure.status_code == 502 and '图片输入' in failure.text
+
+
+def test_rehearsal_reuses_first_question_in_new_session(client, monkeypatch):
+    fake = ResearchFake()
+    calls = []
+
+    async def record(key, variables, **kwargs):
+        calls.append(key)
+        return await fake(key, variables, **kwargs)
+
+    monkeypatch.setattr(prompts, "call", record)
+    sessions = []
+    for _ in range(2):
+        review = upload(client, "interview").json()
+        first = ask(client, "确认并开始", review["chat_id"], "interview")["reply"]
+        assert "主问题" in first["heading"]
+        sessions.append(first["context"]["session_id"])
+    assert sessions[0] != sessions[1]
+    assert calls == ["P01", "P02", "P03"]

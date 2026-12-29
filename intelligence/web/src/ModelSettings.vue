@@ -3,12 +3,11 @@ import { computed, reactive, ref } from 'vue'
 import { ElDrawer, ElMessage } from 'element-plus'
 import { CircleCheck, Connection, Hide, Lock, Search, View } from '@element-plus/icons-vue'
 import { api, message } from './api'
-import { isAuthed, auth } from './auth'
+import { auth, isAuthed } from './auth'
 
 const open = defineModel<boolean>({ required: true })
 const emit = defineEmits<{ changed: []; 'need-login': [] }>()
-const isAdmin = computed(() => auth.current?.user?.role === 'admin')
-const sources = { none: '未配置', env: '环境变量', local: '本机配置', invalid: '配置异常' }
+const sources = { none: '未配置', env: '环境变量', local: '已保存配置', invalid: '配置异常' }
 interface PublicSettings {
   source: keyof typeof sources
   enabled: boolean
@@ -62,7 +61,6 @@ function close() {
   resetFeedback()
 }
 function openPanel() {
-  // 全部功能要求登录；配置写操作仅限管理员（后端强制，前端按角色隐藏）。
   if (!isAuthed()) {
     open.value = false
     emit('need-login')
@@ -72,8 +70,8 @@ function openPanel() {
 }
 async function run(action: Action) {
   if (busy.value) return
-  if (action === 'clear' && !window.confirm('清除本机模型设置和密钥？如有环境变量配置，将恢复使用它，否则将使用规则模式。')) return
-  if (action === 'search-clear' && !window.confirm('清除本机 Tavily 搜索密钥？如已配置环境变量，将恢复使用它，否则联网搜索会回到 Bing RSS。')) return
+  if (action === 'clear' && !window.confirm('清除当前模型设置和密钥？清除后将使用可用的默认设置。')) return
+  if (action === 'search-clear' && !window.confirm('清除当前 Tavily 搜索密钥？如已配置环境变量，将恢复使用它，否则联网搜索会回到 Bing RSS。')) return
   const controller = new AbortController()
   request = controller
   const { signal } = controller
@@ -117,7 +115,7 @@ async function run(action: Action) {
       searchSaved.value = await api<SearchSettings>('/search/settings', 'DELETE', undefined, signal)
       searchForm.api_key = ''
       searchReveal.value = false
-      ElMessage.success(searchSaved.value.enabled ? '已恢复环境变量配置' : '已清除密钥，联网搜索回到 Bing RSS')
+      ElMessage.success(searchSaved.value.enabled ? '已恢复默认配置' : '已清除密钥，联网搜索回到 Bing RSS')
     } else {
       const result = action === 'save'
         ? await api<PublicSettings>('/model/settings', 'PUT', form)
@@ -126,7 +124,7 @@ async function run(action: Action) {
       emit('changed')
       open.value = false
       ElMessage.success(action === 'save' ? '模型设置已保存并启用' :
-        result.enabled ? '已恢复环境变量配置' : '已清除本机配置，当前使用规则模式')
+        result.enabled ? '已恢复默认配置' : '已清除已保存配置，当前使用规则模式')
     }
   } catch (e) {
     if (timedOut) searchError.value = '请求超过 15 秒仍未完成，请检查服务状态后重试。'
@@ -160,26 +158,14 @@ function submitSearch(event: SubmitEvent) {
     @open="openPanel"
     @close="close"
   >
-    <template v-if="saved && !isAdmin">
+    <template v-if="saved">
       <div class="row">
         <h2 class="provider"><Connection />OpenAI 兼容接口</h2>
         <span class="state" :class="{ enabled: saved.enabled }">{{ sources[saved.source] }}</span>
       </div>
-      <p class="note">当前账号为普通用户：仅可查看模型与搜索配置状态。修改、清除与连接测试需要管理员权限。</p>
-      <div class="row">
-        <h2 class="provider"><Search />联网搜索</h2>
-        <span class="state" :class="{ enabled: searchSaved?.enabled }">
-          {{ searchSaved?.provider || '—' }}<template v-if="searchSaved && searchSaved.source !== 'none'"> · {{ sources[searchSaved.source] }}</template>
-        </span>
-      </div>
-    </template>
-    <template v-else-if="saved">
-      <div class="row">
-        <h2 class="provider"><Connection />OpenAI 兼容接口</h2>
-        <span class="state" :class="{ enabled: saved.enabled }">{{ sources[saved.source] }}</span>
-      </div>
+      <p class="note">{{ auth.current?.user.role === 'admin' ? '管理员修改的是本机默认配置。' : '修改只对当前账号生效，清除后恢复本机默认设置。' }}</p>
       <p class="note">启用后，信息情报中心会将问题和相关原文发送到该服务。请使用可信的服务地址。</p>
-      <p v-if="saved.source === 'invalid'" class="err" role="alert">无法读取本机配置，请重新填写或清除配置。</p>
+      <p v-if="saved.source === 'invalid'" class="err" role="alert">无法读取已保存配置，请重新填写或清除配置。</p>
       <form id="model-settings" autocomplete="off" @submit.prevent="submitModel" @input="resetFeedback">
         <fieldset class="fields" :disabled="!!busy">
           <label class="wide">服务地址（Base URL）
@@ -219,7 +205,7 @@ function submitSearch(event: SubmitEvent) {
         </fieldset>
       </form>
       <button v-if="saved.source === 'local' || saved.source === 'invalid'" class="danger"
-        :disabled="!!busy" @click="run('clear')">{{ busy === 'clear' ? '清除中…' : '清除本机配置' }}</button>
+        :disabled="!!busy" @click="run('clear')">{{ busy === 'clear' ? '清除中…' : '清除已保存配置' }}</button>
 
       <section v-if="searchSaved" class="search-panel">
         <div class="row">
@@ -263,7 +249,7 @@ function submitSearch(event: SubmitEvent) {
     <button v-else class="secondary" @click="run('load')">重新加载</button>
     <template #footer>
       <p v-if="error" role="alert" class="err">{{ error }}</p>
-      <template v-if="saved && isAdmin">
+      <template v-if="saved">
         <p v-if="tested" class="success" role="status"><CircleCheck />连接成功，模型已返回有效的 JSON。</p>
         <small v-else class="test-note">测试只发送固定消息，不发送历史对话，也不保存设置。</small>
         <div class="row actions-row">

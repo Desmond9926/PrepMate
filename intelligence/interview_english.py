@@ -33,7 +33,7 @@ def _chain_payload(turns):
     ]
 
 
-def _context(con, user_id):
+def _context(con, user_id, asked=()):
     """P11 输入：target/profile/projects/sources/asked。"""
     profile = con.execute("SELECT * FROM profiles WHERE user_id=?", (user_id,)).fetchone()
     target = json.loads(profile["target"]) if profile and profile["target"] else None
@@ -61,7 +61,7 @@ def _context(con, user_id):
             "SELECT * FROM projects WHERE user_id=? AND status='confirmed'", (user_id,)
         ).fetchall()
     ]
-    bank_rows = banks.find_questions(con, user_id, "英语面试", limit=6)
+    bank_rows = banks.find_questions(con, user_id, "英语面试", limit=6, asked=asked)
     sources = [
         {
             "source_id": f"bank:{r['public_id']}",
@@ -77,7 +77,7 @@ def _context(con, user_id):
 
 
 async def _ask_main(con, session, user, turns, asked, focus):
-    target, profile_payload, projects, sources = _context(con, user["id"])
+    target, profile_payload, projects, sources = _context(con, user["id"], asked)
     if focus:
         profile_payload = {**(profile_payload or {}), "practice_request": focus}
     outcome = await _call_prompt(
@@ -149,6 +149,9 @@ async def next_step(con, session, user, turns, form) -> dict:
         if session["mode"] == "压力"
         else None
     )
+    live_evidence = json.loads(last["audio_evidence"] or "{}")
+    if live_evidence.get("audio_record_id"):
+        live_evidence = {"audio_record_id": live_evidence["audio_record_id"]}  # 语音节奏只供结束后的复盘
     outcome = await _call_prompt(
         "P12",
         {
@@ -157,7 +160,7 @@ async def next_step(con, session, user, turns, form) -> dict:
             "chain": _chain_payload(chain_turns),
             "transcript_original": last["transcript_original"],
             "answer": last["answer"],
-            "audio_evidence": json.loads(last["audio_evidence"]) if last["audio_evidence"] else None,
+            "audio_evidence": live_evidence or None,
             "hint_used": bool(last["hint_used"]),
             "seconds_left": seconds,
             "mode": session["mode"],
@@ -166,8 +169,13 @@ async def next_step(con, session, user, turns, form) -> dict:
         },
     )
     data = outcome.data
+    evidence = live_evidence
+    if not evidence.get("pronunciation"):
+        data.language_feedback.pronunciation = None
+    if not (evidence.get("fluency_available") or evidence.get("fluency_score") is not None):
+        data.language_feedback.fluency = None
     # P12 判断随本轮落库（供 P05 评分与 P06 诊断引用）
-    con.execute(
+    con.defer(
         "UPDATE session_turns SET analysis=? WHERE id=?",
         (json.dumps(data.model_dump(mode="json"), ensure_ascii=False), last["id"]),
     )

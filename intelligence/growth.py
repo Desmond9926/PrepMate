@@ -128,9 +128,14 @@ async def _score_session(con, session, user) -> dict:
     for item in data.items:
         if item.dimension not in rubric or not any(t["chain_id"] == item.chain_id for t in chains):
             raise ExternalServiceError("评分维度或追问链与本场面试不一致")
-        if not audio_evidence and item.dimension in rubrics.AUDIO_ONLY_DIMENSIONS:
+        if item.dimension in rubrics.AUDIO_ONLY_DIMENSIONS and not any(
+            t["chain_id"] == item.chain_id and t["audio_evidence"]
+            and (json.loads(t["audio_evidence"]).get("fluency_available")
+                 if item.dimension == "流利度" else json.loads(t["audio_evidence"]).get("pronunciation"))
+            for t in turns
+        ):
             item.level = None
-            item.null_reason = "未提供语音证据"
+            item.null_reason = "缺少该维度的语音分析证据"
             item.reason = item.null_reason
             item.met, item.missing, item.quotes = [], [], []
         key = (item.chain_id, item.dimension)

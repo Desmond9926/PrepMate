@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, model_validator
 
 import app_config
 import db
+import account_settings
 from errors import Conflict, Forbidden, NotFound, Unauthorized
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
@@ -106,7 +107,7 @@ def decode_token(token: str) -> dict:
         raise Unauthorized("登录凭证无效，请重新登录") from None
 
 
-def get_current_user(authorization: str = Header(default="")) -> dict:
+def _authenticated_user(authorization: str = Header(default="")) -> dict:
     if not authorization.startswith("Bearer "):
         raise Unauthorized("请先登录")
     payload = decode_token(authorization[7:].strip())
@@ -120,6 +121,15 @@ def get_current_user(authorization: str = Header(default="")) -> dict:
     if not row:
         raise Unauthorized("账号不存在或已被移除")
     return {"id": row["id"], "username": row["username"], "role": row["role"]}
+
+
+async def get_current_user(user: dict = Depends(_authenticated_user)):
+    # Bind before FastAPI dispatches sync endpoints to its worker threads.
+    token = account_settings.owner.set(None if user["role"] == "admin" else user["id"])
+    try:
+        yield user
+    finally:
+        account_settings.owner.reset(token)
 
 
 def require_owner(owner_id: str, user: dict) -> None:

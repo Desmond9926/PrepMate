@@ -2,6 +2,15 @@
 import { computed, ref, defineAsyncComponent } from 'vue'
 import { ArrowRight, Refresh, Warning, Clock } from '@element-plus/icons-vue'
 import { type Report, type Summary, percent, date, states, busy } from './types'
+import VoiceReply from '../VoiceReply.vue'
+function practice(text: string) {
+  if (!window.speechSynthesis) return
+  window.speechSynthesis.cancel()
+  const demo = new SpeechSynthesisUtterance(text)
+  demo.lang = 'en-US'
+  demo.rate = .82
+  window.speechSynthesis.speak(demo)
+}
 const GrowthChart = defineAsyncComponent(() => import('./GrowthChart.vue'))
 const props = defineProps<{
   report: Report
@@ -41,7 +50,7 @@ const statusText = computed(() => {
   const s = props.report.report_status
   if (busy(props.report)) return '正在分析作答，完成后这里会自动更新。你可以先回看逐题记录。'
   if (s === 'insufficient') return '没有有效作答，本场不计分。'
-  if (!props.configured) return '尚未配置文本模型，仍可回看问答。请联系管理员配置后生成报告。'
+  if (!props.configured) return '尚未配置文本模型，仍可回看问答。请在模型设置中配置后生成报告。'
   if (s === 'needs_review')
     return '评分已保存，后续诊断未完成。可以先查看已有评分，或重试生成完整报告。'
   if (s === 'failed') return '分析未完成。请检查模型连接及额度后重试，原始作答已保存。'
@@ -178,6 +187,12 @@ const statusText = computed(() => {
           <b v-if="t.parent_id">追问 · {{ t.question }}</b>
           <small>{{ t.question_id }} · 你的回答</small>
           <p>{{ t.answer_status === 'skipped' ? '已跳过' : t.answer || '无有效回答' }}</p>
+          <template v-if="t.voice">
+            <VoiceReply :clip="t.voice" />
+            <small>语音复盘 · 停顿仅供练习参考</small>
+            <p v-for="tip in t.voice.tips" :key="tip">{{ tip }}</p>
+            <button v-if="t.practice_phrase" @click="practice(t.practice_phrase)">▶ 慢速跟读改进示例</button>
+          </template>
           <template v-if="t.feedback"
             ><small>AI 点评</small>
             <p>{{ t.feedback }}</p></template

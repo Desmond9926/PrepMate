@@ -22,6 +22,7 @@ import edge_tts
 import httpx
 import mutagen
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -29,7 +30,7 @@ import app_config
 import db
 import sessions
 import voice_config
-from auth import get_current_user, owned_or_none, require_admin
+from auth import get_current_user, owned_or_none
 from errors import Conflict, InvalidInput, NotFound
 
 router = APIRouter(prefix="/v1", tags=["voice"])
@@ -76,7 +77,7 @@ class SiliconFlowAsr:
             response = httpx.post(
                 self.config.endpoint,
                 headers=headers,
-                files={"file": (name, data, "application/octet-stream")},
+                files={"file": (name, data, ALLOWED_AUDIO.get(Path(name).suffix.lower(), "application/octet-stream"))},
                 data={"model": self.config.model},
                 timeout=self.config.timeout,
             )
@@ -254,15 +255,7 @@ class TranscriptConfirm(BaseModel):
     corrected_text: str = Field(min_length=1, max_length=20000)
 
 
-@router.post("/sessions/{session_id}/turns/{question_id}/audio", status_code=201)
-async def upload_answer_audio(
-    session_id: str,
-    question_id: str,
-    response: Response,
-    file: UploadFile = File(...),
-    user: dict = Depends(get_current_user),
-):
-    """上传学生录音并同步转写：校验归属 → 大小/格式/时长 → 落盘 → ASR。"""
+async def _read_audio(file: UploadFile):
     ext = Path(file.filename or "").suffix.lower()
     if ext not in ALLOWED_AUDIO:
         raise InvalidInput("仅支持 mp3、wav、webm、m4a、ogg 格式的录音文件。")
@@ -277,6 +270,37 @@ async def upload_answer_audio(
     if duration > MAX_AUDIO_SECONDS:
         raise InvalidInput(f"录音时长不能超过 {MAX_AUDIO_SECONDS} 秒。")
 
+    return ext, data, duration
+
+
+@router.post("/voice/transcribe")
+async def transcribe_draft(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    """Transcribe a draft before there is a session question. Do not persist the recording."""
+    ext, data, _ = await _read_audio(file)
+    try:
+        provider = asr_provider()
+        result = await run_in_threadpool(provider.transcribe, "draft" + ext, data)
+    except AsrError as err:
+        raise HTTPException(502, str(err)) from None
+    text = (result.get("text") or "").strip()
+    if not text:
+        raise HTTPException(502, "未识别到语音，请重新录音。")
+    return {"original_text": text}
+
+
+@router.post("/sessions/{session_id}/turns/{question_id}/audio", status_code=201)
+async def upload_answer_audio(
+    session_id: str,
+    question_id: str,
+    response: Response,
+    file: UploadFile = File(...),
+    user: dict = Depends(get_current_user),
+):
+    return await store_answer(session_id, question_id, file, user, await _read_audio(file))
+
+
+async def store_answer(session_id, question_id, file, user, recording):
+    ext, data, duration = recording
     with db.connect() as con:
         session = sessions.get_session(con, session_id, user)
         turn = con.execute(
@@ -314,9 +338,10 @@ async def upload_answer_audio(
                 now(),
             ),
         )
+        con.commit()  # 远程转写期间释放 SQLite 写锁
         provider = asr_provider()
         try:
-            result = provider.transcribe(file.filename or "", data)
+            result = await run_in_threadpool(provider.transcribe, file.filename or "", data)
         except AsrError as err:
             con.execute(
                 "UPDATE audio_records SET status='failed', error=?, updated_at=? WHERE public_id=?",
@@ -623,8 +648,7 @@ def _candidate(form: voice_config.Settings) -> voice_config.Settings:
 
 @router.put("/voice/settings")
 def save_voice_settings(form: voice_config.Settings, user: dict = Depends(get_current_user)):
-    """机器级配置：任何登录用户可读状态；修改/清除仅限管理员。"""
-    require_admin(user)
+    """保存当前账号的语音设置。"""
     config = _candidate(form)
     try:
         voice_config.save(config)
@@ -637,7 +661,6 @@ def save_voice_settings(form: voice_config.Settings, user: dict = Depends(get_cu
 
 @router.delete("/voice/settings")
 def clear_voice_settings(user: dict = Depends(get_current_user)):
-    require_admin(user)
     try:
         voice_config.clear()
     except OSError:

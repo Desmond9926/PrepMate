@@ -128,6 +128,7 @@ def test_resume_profile_build_store_edit_history(client, monkeypatch):
     assert profile["resume_profile"]["profile"]["direction"] == "机器学习"
 
     # 用户修改画像 → 版本 +1，历史保留
+    assert client.post("/v1/me/profile/resume", headers=headers).json()["version"] == 1
     edited = profile["resume_profile"]
     edited["profile"]["direction"] = "计算机视觉"
     r = client.put("/v1/me/profile", json={"resume_profile": edited}, headers=headers)

@@ -61,33 +61,6 @@ ADMIN_ONLY_CASES = [
     ("delete", "/v1/imports/any", {}),
     ("post", "/v1/imports/any/publish", {"json": {"items": [{"index": 0, "topic": "t", "value": "v"}]}}),
     ("post", "/v1/imports/any/suggest", {}),
-    (
-        "put",
-        "/v1/model/settings",
-        {"json": {"endpoint": "https://x.example", "model": "m", "api_key": "sk-x"}},
-    ),
-    ("delete", "/v1/model/settings", {}),
-    (
-        "post",
-        "/v1/model/test",
-        {"json": {"endpoint": "https://x.example", "model": "m", "api_key": "sk-x"}},
-    ),
-    ("put", "/v1/search/settings", {"json": {"api_key": "sk-x"}}),
-    ("delete", "/v1/search/settings", {}),
-    ("post", "/v1/search/test", {"json": {"api_key": "sk-x"}}),
-    (
-        "put",
-        "/v1/voice/settings",
-        {
-            "json": {
-                "provider": "siliconflow",
-                "endpoint": "https://x.example/transcriptions",
-                "model": "m",
-                "api_key": "sk-x",
-            }
-        },
-    ),
-    ("delete", "/v1/voice/settings", {}),
 ]
 
 # 任意登录用户可读的接口：学生令牌必须 200
@@ -347,3 +320,59 @@ def test_admin_promotion_guards_and_no_auto_admin(client):
         ).status_code
         == 200
     )
+
+
+@pytest.mark.parametrize("kind,form", [
+    ("model", {"endpoint": "https://x.example", "model": "demo"}),
+    ("voice", {"endpoint": "https://x.example/transcriptions", "model": "asr"}),
+    ("search", {}),
+])
+def test_student_personal_settings(client, kind, form, monkeypatch):
+    for name in ("PREPMATE_MODEL", "PREPMATE_SEARCH_KEY", "PREPMATE_ASR_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    path = f"/v1/{kind}/settings"
+    before = client.get(path, headers=client.b).json()
+    r = client.put(path, json={**form, "api_key": "private-test-key"}, headers=client.a)
+    assert r.status_code == 200 and r.json()["has_key"]
+    assert "private-test-key" not in r.text
+    assert client.get(path, headers=client.a).json() == r.json()
+    assert client.get(path, headers=client.b).json() == before
+    assert client.delete(path, headers=client.b).status_code == 200
+    assert client.get(path, headers=client.a).json()["has_key"]
+    assert client.delete(path, headers=client.a).json() == before
+
+
+@pytest.mark.parametrize("kind", ["model", "search"])
+def test_student_connection_test(client, kind, monkeypatch):
+    import httpx
+
+    async def post(self, url, **kwargs):
+        return httpx.Response(200, request=httpx.Request("POST", url),
+            json={"results": [], "choices": [{"message": {"content": '{"ok":true}'}}]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    body = {"api_key": "test-key"}
+    if kind == "model":
+        body.update(model="demo", endpoint="https://x.example")
+    r = client.post(f"/v1/{kind}/test", json=body, headers=client.a)
+    assert r.status_code == 200, r.text
+
+
+def test_personal_asr_used_by_transcription(client, monkeypatch):
+    import httpx
+    from test_voice import make_wav
+
+    def post(url, **kwargs):
+        assert url == "https://asr.example/transcriptions"
+        token = kwargs["headers"]["authorization"]
+        return httpx.Response(200, request=httpx.Request("POST", url),
+                              json={"text": "甲" if token == "Bearer key-a" else "乙"})
+
+    monkeypatch.setattr(httpx, "post", post)
+    for headers, key in ((client.a, "key-a"), (client.b, "key-b")):
+        r = client.put("/v1/voice/settings", headers=headers,
+                       json={"endpoint": "https://asr.example/transcriptions", "api_key": key})
+        assert r.status_code == 200
+    for headers, expected in ((client.a, "甲"), (client.b, "乙")):
+        r = client.post("/v1/voice/transcribe", headers=headers, files={"file": ("a.wav", make_wav())})
+        assert r.json() == {"original_text": expected}

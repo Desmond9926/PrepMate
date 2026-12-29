@@ -62,7 +62,7 @@ async def _run():
                 continue
         except Exception as exc:
             log.warning("报告队列暂时不可用：%s", type(exc).__name__)
-        await asyncio.sleep(2)
+        await asyncio.sleep(0.5)
 
 
 @asynccontextmanager
@@ -156,11 +156,19 @@ def detail(public_id: str, user: dict = Depends(get_current_user)):
         report = json.loads(row["report_json"] or "{}")
         turns = []
         for t in con.execute(
-            "SELECT question_id,chain_id,parent_id,question,answer,answer_status,analysis FROM session_turns WHERE session_id=? ORDER BY id",
+            "SELECT question_id,chain_id,parent_id,question,answer,answer_status,analysis,audio_evidence FROM session_turns WHERE session_id=? ORDER BY id",
             (row["id"],),
         ):
             turn = dict(t)
             analysis = turn.pop("analysis")
+            audio = json.loads(turn.pop("audio_evidence") or "{}")
+            if audio.get("audio_record_id") and audio.get("duration_s") and "pauses" in audio:
+                from speech_analysis import review
+                english = row["module"] in ("英语", "english")
+                turn["voice"] = dict(id=audio["audio_record_id"], duration=audio["duration_s"],
+                                     english=english, tips=review(audio, t["answer"] or "", english))
+                turn["practice_phrase"] = (json.loads(analysis or "{}").get("suggested_revision")
+                                           if english else None)
             turn["feedback"] = (
                 interview_chat.feedback(analysis)
                 if analysis and t["answer_status"] == "answered"

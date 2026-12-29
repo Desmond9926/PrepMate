@@ -84,13 +84,14 @@ def feedback(analysis):
         ("grammar", "语法"),
         ("vocabulary", "用词"),
         ("terminology", "术语"),
+        ("fluency", "节奏练习"),
     ]:
         if language.get(key):
             lines.append(label + "：" + "；".join(language[key]))
     return "\n".join(lines)
 
 
-def _save_answer(ctx, text, user, skip):
+def _save_answer(ctx, text, user, skip, evidence=None):
     with db.connect() as con:
         session = sessions.get_session(con, ctx["session_id"], user)
         row = con.execute(
@@ -108,6 +109,9 @@ def _save_answer(ctx, text, user, skip):
             answer=None if skip else text,
             answer_status="skipped" if skip else "answered",
         )
+        if evidence:
+            values.update(transcript_original=text, response_duration=evidence["duration_s"],
+                          audio_evidence=evidence)
         sessions.put_turn(
             con, session, user, row["question_id"], sessions.TurnPut(**values)
         )
@@ -127,21 +131,52 @@ def _finish(ctx, user, reason, **extra):
     )
 
 
-async def respond(text, previous, user, attachment=None):
+async def voice_reply(previous, user, file):
+    import wave
+    from starlette.concurrency import run_in_threadpool
+    import voice
+    import speech_analysis
+    from errors import InvalidInput
+
+    recording = await voice._read_audio(file)
+    if recording[0] != ".wav":
+        raise InvalidInput("请使用面试录音按钮录制 WAV 音频")
+    english = previous["kind"] == "英语"
+    try:
+        evidence = await run_in_threadpool(speech_analysis.measure, recording[1], english)
+    except (wave.Error, EOFError, ValueError):
+        raise InvalidInput("请使用面试录音按钮重新录制单声道 WAV 音频") from None
+    if not evidence["fluency_available"]:
+        raise InvalidInput("没听清你的回答，请确认麦克风已开启，再说一遍。本题已保留。")
+    record = await voice.store_answer(previous["session_id"], previous["question_id"],
+                                      file, user, recording)
+    text = record["original_text"]
+    if len(text) > 20000:
+        raise InvalidInput("回答过长，请分段录音")
+    if not any(c.isalnum() for c in text):
+        raise InvalidInput("没有识别到说话内容，请再说一遍。本题已保留。")
+    evidence.update(audio_record_id=record["public_id"], question_id=previous["question_id"])
+    reply = await respond(text, previous, user, evidence=evidence)
+    reply["voice"] = {"id": record["public_id"], "duration": evidence["duration_s"],
+                      "english": english}
+    return reply
+
+
+async def respond(text, previous, user, attachment=None, evidence=None, interview_mode=None):
     ctx = previous.copy()
     if not ctx.get("stage"):
         # 旧规则对话继续原来的轮次；已开始的模型面试绝不静默切换到模板。
         configured = llm.configured()
         kind = _kind(text) or ("科研" if attachment else None)
         if not configured and kind == "综合" and not ctx.get("round"):
-            return chat.reply("综合素质面试需要模型，请联系管理员配置文本模型。")
+            return chat.reply("综合素质面试需要模型，请在模型设置中配置文本模型。")
         if ctx.get("round") or not configured:
             return dict(chat.interview(text, ctx), answer_mode="rules")
         if not kind:
             return chat.reply(
                 "想练哪种面试？可以告诉我方向和具体想练的内容。", actions=START
             )
-        mode = next(
+        mode = interview_mode or next(
             (m for m in ["压力", "深度", "专项"] if m in text.replace("深度学习", "")),
             "标准",
         )
@@ -159,7 +194,7 @@ async def respond(text, previous, user, attachment=None):
     if attachment and ctx["stage"] in ("material", "review"):
         text = attachment[1]
 
-    if not attachment and text in END:
+    if not evidence and not attachment and text in END:
         if not ctx.get("session_id"):
             return chat.reply("已退出准备阶段。", actions=START)
         if ctx["stage"] == "answer":
@@ -174,8 +209,9 @@ async def respond(text, previous, user, attachment=None):
         )
 
     answered = False
-    skip = text in {"跳过", "换一题", "跳过本题"}
+    skip = not evidence and text in {"跳过", "换一题", "跳过本题"}
     try:
+        cached = None
         if ctx["stage"] in ("material", "review") and (attachment or text != "确认并开始"):
             if "project_id" not in ctx:
                 project = projects.create_project(
@@ -183,16 +219,20 @@ async def respond(text, previous, user, attachment=None):
                 )
                 ctx["project_id"] = project["public_id"]
             pid = ctx["project_id"]
-            materials.upload_material(
+            uploaded = materials.upload_material(
                 pid,
                 Response(),
                 json.dumps({"kind": "note", "filename": attachment[0] if attachment else "项目简介.txt"}),
                 text=text,
                 user=user,
             )
+            if uploaded.get("duplicate") and ctx["stage"] == "review":
+                with db.connect() as con:
+                    project = projects.get_project(con, pid, user)
+                    cached = projects.project_dict(project).get("profile")
             ctx["stage"] = "profile"
         if ctx["stage"] == "profile":
-            result = await interview.build_profile(ctx["project_id"], user)
+            result = {"profile": cached} if cached else await interview.build_profile(ctx["project_id"], user)
             summary = _review(result["profile"])
             if not summary:
                 ctx["stage"] = "material"
@@ -234,7 +274,7 @@ async def respond(text, previous, user, attachment=None):
             )
             ctx.update(session_id=session["public_id"], stage="next")
         if ctx["stage"] == "answer":
-            _save_answer(ctx, text, user, skip)
+            _save_answer(ctx, text, user, skip, evidence)
             answered = not skip
             ctx.update(stage="next", skipped=skip)
         sid = ctx["session_id"]
@@ -265,9 +305,14 @@ async def respond(text, previous, user, attachment=None):
     )
     extra = dict(
         answered=answered,
-        feedback="" if ctx.get("skipped") else analysis,
+        feedback="" if evidence or ctx.get("skipped") else analysis,
         answer_mode=None if step.get("end_reason") == "时间耗尽" else "model",
     )
+    if evidence and ctx["kind"] == "英语":
+        revision = next((json.loads(t["analysis"]).get("suggested_revision", "")
+                         for t in turns if t["question_id"] == ctx["question_id"] and t["analysis"]), "")
+        if revision and revision.casefold().strip() != text.casefold().strip() and re.search(r"[A-Za-z]+ [A-Za-z]+", revision):
+            extra["practice_phrase"] = revision
     if step["action"] == "end":
         return _finish(ctx, user, step.get("reason") or "本场练习已完成", **extra)
     ctx.update(

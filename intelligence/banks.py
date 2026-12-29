@@ -448,18 +448,22 @@ def remove_question(public_id: str, question_id: str, user: dict = Depends(get_c
     return {"deactivated": True}
 
 
-def find_questions(con, user_id, module, limit=5, max_difficulty=None):
+def find_questions(con, user_id, module, limit=5, max_difficulty=None, asked=()):
     """题库检索服务函数（供面试出题模块进程内调用，非 HTTP）。"""
     sql = (
         "SELECT q.*, b.name AS bank_name FROM bank_questions q "
         "JOIN question_banks b ON b.id=q.bank_id "
-        "WHERE b.user_id=? AND b.status='active' AND q.active=1 AND q.module=?"
+        "WHERE (b.user_id=? OR (b.user_id='local' AND b.public_id IN ('PREPMATE-ENG','PREPMATE-COMP'))) "
+        "AND b.status='active' AND q.active=1 AND q.module=?"
     )
     params: list = [user_id, module]
     if max_difficulty is not None:
         sql += " AND q.difficulty<=?"
         params.append(max_difficulty)
-    sql += " ORDER BY q.id LIMIT ?"
+    if asked:
+        sql += " AND q.question NOT IN (" + ",".join("?" for _ in asked) + ")"
+        params.extend(asked)
+    sql += " ORDER BY (b.user_id='local'), q.id LIMIT ?"
     params.append(limit)
     return con.execute(sql, params).fetchall()
 

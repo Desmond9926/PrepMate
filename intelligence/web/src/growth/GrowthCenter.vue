@@ -73,20 +73,26 @@ async function load() {
   request = ctrl
   error.value = ''
   try {
-    const response = await api<Overview>('/growth/overview', 'GET', undefined, ctrl.signal)
+    // A directly selected report is known before the overview arrives.
+    const selected = !isHome.value && activeId.value !== report.value?.public_id ? activeId.value : ''
+    const [response] = await Promise.all([
+      api<Overview>('/growth/overview', 'GET', undefined, ctrl.signal),
+      selected ? api<Report>('/growth/reports/' + selected, 'GET', undefined, ctrl.signal)
+        .then(detail => { if (!ctrl.signal.aborted) report.value = detail }) : undefined,
+    ])
     if (ctrl.signal.aborted) return
     data.value = response
     emit('recent', response.sessions.slice(0, 8))
     const id = activeId.value
     if (
-      id &&
+      id && id !== selected &&
       (id !== report.value?.public_id ||
         report.value.report_status !== rows.value.find((r) => r.public_id === id)?.report_status)
     ) {
       const detail = await api<Report>('/growth/reports/' + id, 'GET', undefined, ctrl.signal)
       if (!ctrl.signal.aborted) report.value = detail
     }
-    if (!ctrl.signal.aborted && rows.value.some(busy)) timer = window.setTimeout(load, 3000)
+    if (!ctrl.signal.aborted && (rows.value.some(busy) || (report.value && busy(report.value)))) timer = window.setTimeout(load, 3000)
   } catch (e) {
     if (!ctrl.signal.aborted) error.value = message(e)
   }

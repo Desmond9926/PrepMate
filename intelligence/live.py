@@ -165,6 +165,14 @@ class Page:
 
 
 async def fetch(client, url, base):
+    try:
+        return await _fetch(client, url, base)
+    except (httpx.ConnectTimeout, httpx.ConnectError):
+        # Retry a transient connection failure once, within the overall search timeout.
+        return await _fetch(client, url, base)
+
+
+async def _fetch(client, url, base):
     for _ in range(3):
         if not same_site(url, base) or not await public_host(url):
             return None
@@ -330,7 +338,7 @@ async def discovery(client, ctx, year):
         ]
     else:
         r = await client.get(
-            "https://cn.bing.com/search",
+            "https://www.bing.com/search",
             params={"format": "rss", "q": terms + " site:edu.cn"},
         )
         r.raise_for_status()
@@ -488,7 +496,12 @@ async def article(client, title, url, ctx):
                 page.url, pdf.get("pdfsrc") or pdf.get("src") or pdf.get("href")
             )
             if same_site(target, page.url):
-                attached = await fetch(client, target, page.url)
+                try:
+                    attached = await fetch(client, target, page.url)
+                except (httpx.RequestError, OSError):
+                    if not blocks:
+                        raise
+                    attached = None
                 if attached and attached.raw.startswith(b"%PDF"):
                     pdf_url = attached.url
                     blocks = await asyncio.to_thread(pdf_blocks, attached.raw) + blocks
@@ -538,7 +551,7 @@ async def online(ctx):
                 *(discovery(client, ctx, y) for y in (missing or [None]))
             )
             links.extend(p for batch in discovery_batches for p in batch)
-            if not batches and not discovery_batches:
+            if not links and not discovery_batches:
                 return [], "unavailable"
         links.sort(key=lambda p: (yr(p[0]), rank_title(p[0], ctx)), reverse=True)
         picked = []

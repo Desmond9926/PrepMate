@@ -3,12 +3,11 @@ import { computed, reactive, ref } from 'vue'
 import { ElDrawer, ElMessage } from 'element-plus'
 import { Hide, Lock, Microphone, View } from '@element-plus/icons-vue'
 import { api, message } from './api'
-import { isAuthed, auth } from './auth'
+import { auth, isAuthed } from './auth'
 
 const open = defineModel<boolean>({ required: true })
 const emit = defineEmits<{ changed: []; 'need-login': [] }>()
-const isAdmin = computed(() => auth.current?.user?.role === 'admin')
-const sources = { none: '未配置', env: '环境变量', local: '本机配置', invalid: '配置异常' }
+const sources = { none: '未配置', env: '环境变量', local: '已保存配置', invalid: '配置异常' }
 interface PublicSettings {
   source: keyof typeof sources
   enabled: boolean
@@ -58,7 +57,7 @@ function requestLogin() {
 }
 async function run(action: Action) {
   if (busy.value) return
-  if (action === 'clear' && !window.confirm('清除本机语音设置和密钥？如有环境变量配置，将恢复使用它，否则录音回答将无法转写。')) return
+  if (action === 'clear' && !window.confirm('清除当前语音设置和密钥？清除后将使用可用的默认设置。')) return
   const controller = new AbortController()
   request = controller
   const { signal } = controller
@@ -71,7 +70,7 @@ async function run(action: Action) {
       const data = await api<PublicSettings>('/voice/settings', 'GET', undefined, signal)
       saved.value = data
       const { endpoint, model, timeout } = data
-      Object.assign(form, { endpoint, model, timeout, api_key: '' })
+      Object.assign(form, { endpoint: endpoint || 'https://api.siliconflow.cn/v1/audio/transcriptions', model: model || 'FunAudioLLM/SenseVoiceSmall', timeout, api_key: '' })
     } else {
       const result = action === 'save'
         ? await api<PublicSettings>('/voice/settings', 'PUT', {
@@ -86,7 +85,7 @@ async function run(action: Action) {
       emit('changed')
       open.value = false
       ElMessage.success(action === 'save' ? '语音设置已保存并启用' :
-        result.enabled ? '已恢复环境变量配置' : '已清除本机配置，录音回答将无法转写')
+        result.enabled ? '已恢复默认配置' : '已清除已保存配置，录音回答将无法转写')
     }
   } catch (e) {
     if (!signal.aborted) error.value = message(e)
@@ -117,15 +116,6 @@ function submit(event: SubmitEvent) {
       <p class="note">语音设置需要登录：语音转写服务与录音记录按账号保存。登录后即可配置。</p>
       <button class="primary" @click="requestLogin">去登录</button>
     </template>
-    <template v-else-if="saved && !isAdmin">
-      <div class="row">
-        <h2 class="provider"><Microphone />SiliconFlow 语音转写（ASR）</h2>
-        <span class="state" :class="{ enabled: saved.enabled }">
-          {{ saved.enabled ? providerName : '未配置' }}<template v-if="saved.source !== 'none'"> · {{ sources[saved.source] }}</template>
-        </span>
-      </div>
-      <p class="note">当前账号为普通用户：仅可查看语音转写配置状态。修改与清除需要管理员权限。</p>
-    </template>
     <template v-else-if="saved">
       <div class="row">
         <h2 class="provider"><Microphone />SiliconFlow 语音转写（ASR）</h2>
@@ -133,8 +123,9 @@ function submit(event: SubmitEvent) {
           {{ saved.enabled ? providerName : '未配置' }}<template v-if="saved.source !== 'none'"> · {{ sources[saved.source] }}</template>
         </span>
       </div>
+      <p class="note">{{ auth.current?.user.role === 'admin' ? '管理员修改的是本机默认配置。' : '修改只对当前账号生效，清除后恢复本机默认设置。' }}</p>
       <p class="note">启用后，面试训练中的录音回答会发送到该服务进行语音转写。语音配置与文本模型完全独立，不影响模型设置。请使用可信的服务地址。</p>
-      <p v-if="saved.source === 'invalid'" class="err" role="alert">无法读取本机配置，请重新填写或清除配置。</p>
+      <p v-if="saved.source === 'invalid'" class="err" role="alert">无法读取已保存配置，请重新填写或清除配置。</p>
       <form id="voice-settings" autocomplete="off" @submit.prevent="submit" @input="resetFeedback">
         <fieldset class="fields" :disabled="!!busy">
           <label class="wide">服务地址（完整转写接口地址）
@@ -171,13 +162,13 @@ function submit(event: SubmitEvent) {
         </fieldset>
       </form>
       <button v-if="saved.source === 'local' || saved.source === 'invalid'" class="danger"
-        :disabled="!!busy" @click="run('clear')">{{ busy === 'clear' ? '清除中…' : '清除本机配置' }}</button>
+        :disabled="!!busy" @click="run('clear')">{{ busy === 'clear' ? '清除中…' : '清除已保存配置' }}</button>
     </template>
     <p v-else-if="busy" class="note" role="status">正在读取语音设置…</p>
     <button v-else class="secondary" @click="run('load')">重新加载</button>
     <template #footer>
       <p v-if="error" role="alert" class="err">{{ error }}</p>
-      <template v-if="saved && isAdmin">
+      <template v-if="saved">
         <small class="test-note">保存后立即生效；语音转写只发送录音文件，不发送对话历史。</small>
         <div class="row actions-row">
           <button class="primary" type="submit" form="voice-settings" :disabled="!!busy">

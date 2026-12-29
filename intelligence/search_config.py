@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from model_config import _protect
 
+import account_settings
+
 CONFIG_FILE = (
     Path(os.getenv("LOCALAPPDATA") or Path.home() / ".config")
     / "PrepMate"
@@ -27,7 +29,7 @@ class SearchForm(BaseModel):
 
 def current() -> tuple[str, str]:
     try:
-        data = CONFIG_FILE.read_bytes()
+        data = account_settings.active(CONFIG_FILE).read_bytes()
     except FileNotFoundError:
         key = os.getenv("PREPMATE_SEARCH_KEY", "").strip()
         if not key:
@@ -72,17 +74,18 @@ def resolve(form: SearchForm) -> tuple[str, str]:
 
 def save(key: str) -> None:
     data = _protect(key.encode("utf-8"))
-    CONFIG_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = account_settings.personal(CONFIG_FILE)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = None
     try:
-        with NamedTemporaryFile(dir=CONFIG_FILE.parent, delete=False) as stream:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             temp = Path(stream.name)
             stream.write(data)
-        temp.replace(CONFIG_FILE)
+        temp.replace(path)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
 
 
 def clear() -> None:
-    CONFIG_FILE.unlink(missing_ok=True)
+    account_settings.personal(CONFIG_FILE).unlink(missing_ok=True)

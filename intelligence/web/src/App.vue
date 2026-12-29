@@ -32,6 +32,8 @@ import { auth, logout, restoreSession } from './auth'
 import type { Center, Conversation, ConversationDetail, Turn, Studio } from './conversation'
 import ImportPanel from './ImportPanel.vue'
 import ModelSettings from './ModelSettings.vue'
+import VoiceReply from './VoiceReply.vue'
+import VoiceInput from './VoiceInput.vue'
 import VoiceSettings from './VoiceSettings.vue'
 import LoginPanel from './LoginPanel.vue'
 import EvidenceCard from './EvidenceCard.vue'
@@ -100,7 +102,7 @@ const modeOf = (id: Center) => modes.find((m) => m.id === id)!
 const center = ref<Center>('intel')
 const mode = computed(() => modeOf(center.value))
 function blank() {
-  return { file: null as File | null, id: '', turns: [] as Turn[], input: '', pending: '', failed: '', error: '', online: true }
+  return { file: null as File | null, id: '', turns: [] as Turn[], input: '', interviewMode: '标准' as '标准' | '压力', pending: '', failed: '', error: '', online: true }
 }
 const rooms = reactive({ intel: blank(), interview: blank(), growth: blank() })
 const room = computed(() => rooms[center.value])
@@ -108,6 +110,69 @@ const welcome = computed(() => !room.value.turns.length && !room.value.pending &
 const history = ref<Conversation[]>([])
 const studio = ref<Studio>({ drafts: [], done: [], model_enabled: false })
 const voiceEnabled = ref(false)
+const micBusy = ref(false)
+const submittingVoice = ref(false)
+const voiceBusy = computed(() => micBusy.value || submittingVoice.value)
+const preview = ref<Blob | null>(null)
+function showPreview(blob: Blob | null) {
+  preview.value = blob
+  if (blob) scrollToLast()
+}
+const activeQuestion = computed(() => {
+  const turns = room.value.turns
+  const context = turns[turns.length - 1]?.reply.context
+  return context?.stage === 'answer' ? context : undefined
+})
+const readAloud = ref(false)
+function stopReading() { window.speechSynthesis?.cancel() }
+function speakQuestion(text: string) {
+  document.querySelectorAll('audio').forEach(audio => audio.pause())
+  if (!window.speechSynthesis) return ElMessage.warning('浏览器不支持朗读')
+  window.speechSynthesis.cancel()
+  const speech = new SpeechSynthesisUtterance(text)
+  speech.lang = /[一-龥]/.test(text) ? 'zh-CN' : 'en-US'
+  speech.rate = 0.95
+  window.speechSynthesis.speak(speech)
+}
+function playNext(turn: Turn) {
+  if (readAloud.value && center.value === 'interview' && turn.reply.context?.stage === 'answer')
+    speakQuestion(turn.reply.answer)
+}
+function acceptVoice(turn: Turn) {
+  const current = rooms.interview
+  if (current.id !== turn.chat_id) return
+  current.failed = current.error = ''
+  current.turns.push(turn)
+  if (turn.reply.finished) growthRefresh.value++
+  refreshHistory()
+  scrollToLast(true)
+  playNext(turn)
+}
+async function submitVoice(audio: Promise<Blob>, chat: string, question: string) {
+  const owner = currentUser.value?.id
+  submittingVoice.value = true
+  try {
+    const blob = await audio
+    if (owner !== currentUser.value?.id || rooms.interview.id !== chat) return
+    showPreview(blob)
+    const form = new FormData()
+    form.append('file', blob, 'answer.wav')
+    form.append('chat_id', chat)
+    form.append('question_id', question)
+    const turn = await api<Turn>('/chat/voice', 'POST', form, AbortSignal.timeout(120_000))
+    if (owner === currentUser.value?.id) acceptVoice(turn)
+  } catch (e) {
+    if (owner !== currentUser.value?.id) return
+    const detail = message(e)
+    if (/没听清|为空|没有识别|录音太短|EncodingError/.test(detail))
+      ElMessage.warning('没听清你的回答，请再录一次。本题已保留。')
+    else ElMessage.error('语音提交未完成，请先从最近对话确认结果。' + detail)
+  } finally {
+    showPreview(null)
+    submittingVoice.value = false
+  }
+}
+watch([center, () => room.value.id], () => window.speechSynthesis?.cancel(), { flush: 'sync' })
 const modelPanel = ref(false)
 const voicePanel = ref(false)
 const loginPanel = ref(false)
@@ -143,14 +208,23 @@ async function scrollToLast(start = false) {
 function focusEditor() {
   if (!narrow.matches) nextTick(() => input.value?.focus())
 }
+let opening: AbortController | undefined
+function cancelOpening() {
+  if (!opening) return
+  opening.abort()
+  opening = undefined
+  loading.value = false
+}
 function switchCenter(id: Center) {
+  cancelOpening()
   center.value = id
   closeMobile()
   scrollToLast(true)
 }
 function start(id: Center = center.value) {
   if (id === 'growth') return openGrowth()
-  if (rooms[id].pending || loading.value) {
+  cancelOpening()
+  if ((id === 'interview' && voiceBusy.value) || rooms[id].pending || loading.value) {
     ElMessage.info('请等本轮对话结束')
     return
   }
@@ -178,7 +252,7 @@ async function refreshStudio() {
   }
 }
 async function refreshVoice() {
-  // 语音设置接口需要登录（JWT）；登录页未上线前静默保持“未配置”，打开语音设置页会显示具体原因。
+  if (!currentUser.value) return
   try {
     const settings = await api<{ enabled: boolean }>('/voice/settings')
     voiceEnabled.value = settings.enabled
@@ -187,20 +261,23 @@ async function refreshVoice() {
   }
 }
 async function openChat(c: Conversation) {
+  cancelOpening()
   if (loading.value) return
   if (rooms[c.center].id === c.id) {
     switchCenter(c.center)
     return
   }
-  if (rooms[c.center].pending) {
+  if ((c.center === 'interview' && voiceBusy.value) || rooms[c.center].pending) {
     ElMessage.info('这个中心的上一条消息仍在处理')
     return
   }
+  const ctrl = new AbortController()
+  opening = ctrl
   loading.value = true
   try {
     const owner = currentUser.value?.id
-    const detail = await api<ConversationDetail>('/chats/' + c.id)
-    if (owner !== currentUser.value?.id) return
+    const detail = await api<ConversationDetail>('/chats/' + c.id, 'GET', undefined, ctrl.signal)
+    if (ctrl.signal.aborted || owner !== currentUser.value?.id) return
     rooms[detail.center] = {
       ...blank(),
       id: detail.id,
@@ -209,10 +286,12 @@ async function openChat(c: Conversation) {
     }
     switchCenter(detail.center)
   } catch (e) {
-    ElMessage.error(message(e))
-    refreshHistory()
+    if (!ctrl.signal.aborted) {
+      ElMessage.error(message(e))
+      refreshHistory()
+    }
   } finally {
-    loading.value = false
+    if (opening === ctrl) cancelOpening()
   }
 }
 async function remove(c: Conversation) {
@@ -251,6 +330,8 @@ function openLogin() {
   loginPanel.value = true
 }
 watch(() => currentUser.value?.id, () => {
+  cancelOpening()
+  modelPanel.value = voicePanel.value = voiceEnabled.value = false
   recentReports.value = []
   growthPage.value = 'overview'
   history.value = []
@@ -349,30 +430,35 @@ async function send(text = room.value.input) {
     target = center.value,
     file = current.file,
     question = text.trim() || (file ? (target === 'intel' ? '请概括附件要点' : '根据附件开始科研面试') : '')
-  if (!question || current.pending || loading.value) return
+  if (voiceBusy.value || question.length > 2000 || !question || current.pending || loading.value) return
+  const selectedMode = target === "interview" ? current.interviewMode : undefined
   current.pending = question
   current.failed = current.error = ''
   if (text === current.input) current.input = ''
   scrollToLast()
   try {
     let turn: Turn
+    const deadline = AbortSignal.timeout(120_000)
     if (file) {
       const form = new FormData()
       form.append('file', file)
       form.append('message', question)
       form.append('center', target)
+      if (selectedMode) form.append('interview_mode', selectedMode)
       if (current.id) form.append('chat_id', current.id)
-      turn = await api<Turn>('/chat/attachment', 'POST', form)
+      turn = await api<Turn>('/chat/attachment', 'POST', form, deadline)
       if (target === 'interview') current.file = null
     } else turn = await api<Turn>('/chat', 'POST', {
       center: target,
       chat_id: current.id || null,
       message: question,
       online: target === 'intel' && current.online,
-    })
+      interview_mode: selectedMode,
+    }, deadline)
     if (current !== rooms[target]) return
     current.id = turn.chat_id
     current.turns.push(turn)
+    if (current === room.value) playNext(turn)
     if (target === 'interview' && turn.reply.finished) {
       growthPage.value = 'overview'
       growthRefresh.value++
@@ -380,7 +466,8 @@ async function send(text = room.value.input) {
     refreshHistory()
   } catch (e) {
     current.failed = question
-    current.error = message(e)
+    current.error = e instanceof DOMException && e.name === "TimeoutError"
+      ? "等待响应超时，请从最近对话确认结果，或重试。" : message(e)
   } finally {
     current.pending = ''
     if (current === room.value) {
@@ -437,6 +524,7 @@ function onAuthChanged() {
   }
 }
 onUnmounted(() => {
+  window.speechSynthesis?.cancel()
   narrow.removeEventListener('change', resizeSidebar)
   window.removeEventListener('paste', pasteAttachment)
 })
@@ -570,12 +658,13 @@ onUnmounted(() => {
           <Campus />
           <h1>{{ mode.title }}</h1>
           <p>{{ mode.intro }}</p>
-          <p v-if="center === 'interview' && !studio.model_enabled">未配置文本模型，仅提供本地模拟练习。请联系管理员打开「模型设置」。</p>
+          <p v-if="center === 'interview' && !studio.model_enabled">未配置文本模型，仅提供本地模拟练习。请打开「模型设置」。</p>
         </div>
         <div v-else class="stream" ref="stream" role="log" aria-label="对话内容" aria-live="polite">
           <div class="thread measure">
             <article v-for="(turn, i) in room.turns" :key="turn.id">
-              <div class="question"><span v-if="turn.reply.attachment" class="sent-file"><Paperclip />{{ turn.reply.attachment }}</span>{{ turn.message }}</div>
+              <div class="question" v-if="turn.reply.voice"><VoiceReply :clip="turn.reply.voice" /></div>
+              <div class="question" v-else><span v-if="turn.reply.attachment" class="sent-file"><Paperclip />{{ turn.reply.attachment }}</span>{{ turn.message }}</div>
               <div class="response">
                 <Logo />
                 <div class="content">
@@ -599,7 +688,7 @@ onUnmounted(() => {
                     <span v-if="center === 'interview' && turn.reply.answer_mode === 'rules'" class="model-mark">本地规则 · 未调用模型</span>
                     <time :datetime="turn.created">{{ turn.reply.status ? '查询于 ' : '' }}{{ date(turn.created) }}</time>
                   </div>
-                  <details v-if="turn.reply.feedback" class="feedback">
+                  <details v-if="!turn.reply.voice && turn.reply.feedback" class="feedback">
                     <summary>上一题 · AI 点评</summary>
                     <p class="answer">{{ turn.reply.feedback }}</p>
                   </details>
@@ -640,6 +729,10 @@ onUnmounted(() => {
                 </div>
               </div>
             </article>
+            <article v-if="preview && center === 'interview'">
+              <div class="question"><VoiceReply :clip="{id:'', blob:preview, duration:(preview.size-44)/32000}" /></div>
+              <div class="pending"><Logo />正在听取回答，准备下一题…</div>
+            </article>
             <article v-if="room.pending || room.failed">
               <div class="question">{{ room.pending || room.failed }}</div>
               <div v-if="room.pending" class="pending">
@@ -654,6 +747,11 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="compose measure">
+          <div v-if="center === 'interview'" class="speech-tools">
+            <label><input type="checkbox" :disabled="voiceBusy" v-model="readAloud" @change="readAloud ? activeQuestion && speakQuestion(room.turns[room.turns.length-1].reply.answer) : stopReading()" /> 自动读题</label>
+            <button v-if="activeQuestion && !voiceBusy" type="button" @click="speakQuestion(room.turns[room.turns.length-1].reply.answer)">重听问题</button>
+            <span>{{ voiceBusy ? '录音或分析中，请稍候' : activeQuestion ? '停止录音后直接提交，可回听' : '开始面试后可录音作答' }}</span>
+          </div>
           <form class="composer" @submit.prevent="send()" @dragover.prevent @drop.prevent="selectFile($event.dataTransfer?.files)">
             <div v-if="room.file" class="file-preview">
               <img v-if="previewUrl" :src="previewUrl" alt="待发送图片预览" />
@@ -665,6 +763,7 @@ onUnmounted(() => {
               <button type="button" :disabled="!!room.pending" aria-label="移除附件" @click="removeFile"><Close /></button>
             </div>
             <textarea
+              :disabled="voiceBusy"
               ref="input"
               v-model="room.input"
               :rows="welcome ? 2 : 1"
@@ -682,6 +781,10 @@ onUnmounted(() => {
               @keydown.enter="onEnter"
             ></textarea>
             <div class="tools">
+              <VoiceInput v-if="center === 'interview' && activeQuestion?.question_id" :key="currentUser.id + ':' + room.id + ':' + activeQuestion.question_id"
+                :enabled="voiceEnabled" :disabled="!!room.pending || loading || submittingVoice"
+                :chat="room.id" :question="activeQuestion.question_id"
+                @setup="openVoiceSettings" @busy="micBusy = $event" @submit="submitVoice" />
               <input ref="picker" type="file" hidden accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,.webp" @change="pickFile" />
               <button v-if="canAttach" class="attach-btn" type="button" aria-label="上传附件" :disabled="!!room.pending || loading"
                 title="选择、拖放或 Ctrl+V 粘贴一个附件：PNG、JPG、WebP、文字 PDF、DOCX、PPTX、UTF-8 TXT，最大 8 MB、正文 16000 字" @click="picker?.click()"><Paperclip /></button>
@@ -714,10 +817,15 @@ onUnmounted(() => {
               <span class="key-hint">{{
                 room.input.length > 1700 ? `${room.input.length} / 2000` : canAttach ? 'Ctrl + V 粘贴附件' : 'Shift + Enter 换行'
               }}</span>
+              <select v-if="center === 'interview' && !room.turns.at(-1)?.reply.context?.stage && !room.turns.at(-1)?.reply.context?.round"
+                v-model="room.interviewMode" class="interview-mode" aria-label="面试模式" :disabled="!!room.pending || loading">
+                <option value="标准">标准面试</option>
+                <option value="压力">压力面试</option>
+              </select>
               <button
                 class="send"
                 type="submit"
-                :disabled="(!room.input.trim() && !room.file) || !!room.pending || loading"
+                :disabled="voiceBusy || room.input.length > 2000 || (!room.input.trim() && !room.file) || !!room.pending || loading"
                 title="发送（Enter）"
                 aria-label="发送"
               >
@@ -746,8 +854,8 @@ onUnmounted(() => {
         <button class="primary" @click="openLogin">登录 / 注册</button>
       </div>
     </section>
-    <ModelSettings v-model="modelPanel" @changed="refreshStudio" @need-login="openLogin" />
-    <VoiceSettings v-model="voicePanel" @changed="refreshVoice" @need-login="openLogin" />
+    <ModelSettings :key="currentUser?.id" v-model="modelPanel" @changed="refreshStudio" @need-login="openLogin" />
+    <VoiceSettings :key="currentUser?.id" v-model="voicePanel" @changed="refreshVoice" @need-login="openLogin" />
     <LoginPanel v-model="loginPanel" @changed="onAuthChanged" />
     <IntelLibrary v-model="archivePanel" :initial-id="archiveItemId" />
     <ImportPanel

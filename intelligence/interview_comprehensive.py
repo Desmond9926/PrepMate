@@ -9,6 +9,7 @@
 import json
 
 import app_config
+import banks
 import pressure
 import prompts
 import sessions
@@ -71,6 +72,14 @@ def _context(con, user_id):
 
 async def _ask_main(con, session, user, turns, asked, focus):
     target, profile_payload, confirmed_facts, sources = _context(con, user["id"])
+    for row in banks.find_questions(con, user["id"], "综合素质", limit=6, asked=asked):
+        sources.append({
+            "source_id": f"bank:{row['public_id']}",
+            "kind": "bank_question",
+            "filename": row["bank_name"],
+            "locator": row["point_key"],
+            "text": row["question"] + "\n追问方向：" + (row["expected_knowledge"] or ""),
+        })
     if focus:
         profile_payload = {**(profile_payload or {}), "practice_request": focus}
     outcome = await _call_prompt(
@@ -161,7 +170,7 @@ async def next_step(con, session, user, turns, form) -> dict:
     )
     data = outcome.data
     # P14 判断（含 behavior_evidence）随本轮落库（供 P05 评分与 P06 诊断引用）
-    con.execute(
+    con.defer(
         "UPDATE session_turns SET analysis=? WHERE id=?",
         (json.dumps(data.model_dump(mode="json"), ensure_ascii=False), last["id"]),
     )

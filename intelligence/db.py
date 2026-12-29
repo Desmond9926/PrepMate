@@ -23,3 +23,23 @@ def connect():
 
 def fetch_one(con, sql, params=()):
     return con.execute(sql, params).fetchone()
+
+
+class _StepConnection:
+    """Delay analysis and pressure writes until model calls succeed."""
+    def __init__(self, con):
+        self.execute = con.execute
+        self.pending = []
+
+    def defer(self, sql, params):
+        self.pending.append((sql, params))
+
+
+@contextmanager
+def interview_step():
+    with connect() as con:
+        step = _StepConnection(con)
+        yield step
+        # Same transaction as the next question. Exceptions discard pending updates.
+        for sql, params in step.pending:
+            con.execute(sql, params)

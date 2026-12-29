@@ -7,7 +7,9 @@
 - 画像供专业知识/英语/综合素质出题模块调用（resume 字段随 profile 传入）。
 """
 
+import hashlib
 import json
+import llm
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends
@@ -75,6 +77,20 @@ async def build_resume_profile(user: dict = Depends(get_current_user)):
         ).fetchone()
         old_profile = json.loads(row["resume_profile"]) if row and row["resume_profile"] else None
         sources = _project_sources_of_user(con, user["id"])
+        settings = llm.settings()
+        signature = hashlib.sha256(json.dumps([
+            resume_text, sources, prompts.get("P20").version,
+            settings.model if settings else None, settings.endpoint if settings else None,
+        ], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        history = []
+        if row and row["resume_history"]:
+            try:
+                history = json.loads(row["resume_history"])
+            except json.JSONDecodeError:
+                history = []
+        if history and history[-1].get("signature") == signature and history[-1]["profile"] == old_profile:
+            return dict(version=row["resume_version"], prompt_version=history[-1]["prompt_version"],
+                        **{k: old_profile[k] for k in ("profile", "uncertain", "questions")})
         try:
             outcome = await prompts.call(
                 "P20",
@@ -84,13 +100,7 @@ async def build_resume_profile(user: dict = Depends(get_current_user)):
             raise ExternalServiceError(str(err)) from None
         payload = outcome.data.model_dump(mode="json")
         version = (row["resume_version"] if row else 0) + 1
-        history = []
-        if row and row["resume_history"]:
-            try:
-                history = json.loads(row["resume_history"])
-            except json.JSONDecodeError:
-                history = []
-        history.append({"version": version, "created_at": now(), "profile": payload})
+        history.append({"version": version, "signature": signature, "prompt_version": outcome.version, "created_at": now(), "profile": payload})
         history = history[-20:]  # 保留最近 20 个历史版本
         ts = now()
         con.execute(

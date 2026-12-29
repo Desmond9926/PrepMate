@@ -54,7 +54,7 @@ export function onUnauthorized(handler: () => void) {
   unauthorizedHandler = handler
 }
 
-function bearerToken(): string {
+export function bearerToken(): string {
   try {
     const raw = localStorage.getItem(TOKEN_KEY)
     if (!raw) return ''

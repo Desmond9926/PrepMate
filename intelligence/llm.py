@@ -7,7 +7,11 @@ that expose the usual ``/v1/chat/completions`` route.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import re
 from typing import Any
 
@@ -28,6 +32,8 @@ class ModelError(RuntimeError):
                 return "认证失败，请检查 API Key 和模型访问权限。"
             if code in (400, 404, 422):
                 return "服务未接受请求，请核对接口地址、模型名称和参数。"
+            if code == 402:
+                return "模型服务返回 HTTP 402，账号余额不足。请检查 API 平台余额。"
             if code == 429:
                 return "请求受限，请检查服务额度或稍后再试。"
             return f"模型服务返回 HTTP {code}，请检查服务状态。"
@@ -62,6 +68,10 @@ def _payload(
         "messages": messages,
         "temperature": config.temperature,
     }
+    # Limit the low-latency option to the official Flash endpoint.
+    if (config.model.lower() in {"deepseek-v4-flash", "deepseek-flash"}
+            and httpx.URL(config.endpoint).host == "api.deepseek.com" and json_mode):
+        payload["thinking"] = {"type": "disabled"}
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     return payload
@@ -147,6 +157,34 @@ def json_sync(
     return _json_text(_content(body))
 
 
+class _RejectCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
+
+
+_deepseek_client: ContextVar[httpx.AsyncClient | None] = ContextVar("deepseek_client", default=None)
+
+
+@asynccontextmanager
+async def model_connections():
+    # Only pool the official endpoint. Account credentials remain request headers.
+    async with httpx.AsyncClient(
+        cookies=CookieJar(policy=_RejectCookies()),
+        limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60),
+    ) as client:
+        with use_model_connections(client):
+            yield client
+
+
+@contextmanager
+def use_model_connections(client):
+    token = _deepseek_client.set(client)
+    try:
+        yield
+    finally:
+        _deepseek_client.reset(token)
+
+
 async def json_async(
     messages: list[dict[str, Any]],
     timeout: float | None = None,
@@ -158,22 +196,27 @@ async def json_async(
     if config is None:
         raise ModelError("model is not configured")
     limit = timeout or config.timeout
-    payload = _payload(config, messages, True)
-    async with httpx.AsyncClient(timeout=limit) as client:
-        try:
+    async def request(client):
+        response = await client.post(
+            config.endpoint, headers=_headers(config), json=_payload(config, messages, True), timeout=limit
+        )
+        if response.status_code == 400:
+            # Some OpenAI-compatible gateways do not implement response_format.
             response = await client.post(
-                config.endpoint, headers=_headers(config), json=payload
+                config.endpoint, headers=_headers(config), json=_payload(config, messages, False), timeout=limit
             )
-            if response.status_code == 400:
-                # A few OpenAI-compatible gateways do not implement response_format.
-                response = await client.post(
-                    config.endpoint,
-                    headers=_headers(config),
-                    json=_payload(config, messages, False),
-                )
-            body = _decode(response)
-        except ModelError:
-            raise
-        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as err:
-            raise ModelError("model request failed") from err
-    return _json_text(_content(body))
+        return _json_text(_content(_decode(response)))
+
+    try:
+        # Per-read timeouts are reset by upstream keepalive packets.
+        async with asyncio.timeout(limit):
+            endpoint = httpx.URL(config.endpoint)
+            client = _deepseek_client.get() if endpoint.scheme == "https" and endpoint.host == "api.deepseek.com" else None
+            if client is not None:
+                return await request(client)
+            async with httpx.AsyncClient() as temporary:
+                return await request(temporary)
+    except TimeoutError:
+        raise ModelError("model request timed out") from httpx.ReadTimeout("total deadline exceeded")
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as err:
+        raise ModelError("model request failed") from err

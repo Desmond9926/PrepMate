@@ -39,6 +39,8 @@ export interface Report extends Summary {
     question: string
     answer: string | null
     answer_status: string
+    voice?: import('../conversation').Answer['voice']
+    practice_phrase?: string
     feedback: string
   }[]
 }

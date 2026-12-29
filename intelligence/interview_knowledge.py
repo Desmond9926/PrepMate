@@ -7,6 +7,7 @@
 - 后端强制追问上限与跳过约束；学生端只返回问题与题面信息。
 """
 
+import asyncio
 import json
 
 import app_config
@@ -172,29 +173,31 @@ async def next_step(con, session, user, turns, form) -> dict:
     used = last["followup_depth"]
     skip = form.skip or last["answer_status"] == "skipped"
 
-    # P16 回答分析（六方面质量判断）
-    p16 = await _call_prompt(
-        "P16",
-        {
-            "question": main["question"],
-            "criteria": json.loads(main["criteria"]) if main["criteria"] else [],
-            "chain": _chain_payload(chain_turns),
-            "answer": last["answer"],
-            "hint_used": bool(last["hint_used"]),
-        },
-    )
-    # P19 历史回答关联（须带历史证据）
+    # P16 与 P19 只依赖已保存的回答，策略请求需等待两者。
     history = [
         {"question_id": t["question_id"], "question": t["question"], "answer": t["answer"]}
         for t in turns
         if t["id"] != last["id"]
     ]
-    p19 = await _call_prompt(
-        "P19",
-        {"current_chain": _chain_payload(chain_turns), "history": history},
-    )
+    chain = _chain_payload(chain_turns)
+    tasks = [
+        asyncio.create_task(_call_prompt("P16", {
+            "question": main["question"],
+            "criteria": json.loads(main["criteria"]) if main["criteria"] else [],
+            "chain": chain,
+            "answer": last["answer"],
+            "hint_used": bool(last["hint_used"]),
+        })),
+        asyncio.create_task(_call_prompt("P19", {"current_chain": chain, "history": history})),
+    ]
+    try:
+        p16, p19 = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     # P16/P19 判断随本轮落库（供 P05 评分与 P06 诊断引用）
-    con.execute(
+    con.defer(
         "UPDATE session_turns SET analysis=? WHERE id=?",
         (
             json.dumps(

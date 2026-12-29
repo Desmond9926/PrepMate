@@ -9,6 +9,8 @@ from tempfile import NamedTemporaryFile
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+import account_settings
+
 CONFIG_FILE = (
     Path(os.getenv("LOCALAPPDATA") or Path.home() / ".config")
     / "PrepMate"
@@ -90,7 +92,7 @@ def _protect(data: bytes, *, decrypt: bool = False) -> bytes:
 
 def current() -> tuple[Settings | None, str]:
     try:
-        data = CONFIG_FILE.read_bytes()
+        data = account_settings.active(CONFIG_FILE).read_bytes()
     except FileNotFoundError:
         endpoint, model = _env_endpoint(), os.getenv("PREPMATE_MODEL", "").strip()
         if not endpoint or not model:
@@ -170,17 +172,18 @@ def save(config: Settings) -> None:
         config.api_key.get_secret_value() if config.api_key is not None else None
     )
     data = _protect(json.dumps(fields).encode())
-    CONFIG_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = account_settings.personal(CONFIG_FILE)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = None
     try:
-        with NamedTemporaryFile(dir=CONFIG_FILE.parent, delete=False) as stream:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             temp = Path(stream.name)
             stream.write(data)
-        temp.replace(CONFIG_FILE)
+        temp.replace(path)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
 
 
 def clear() -> None:
-    CONFIG_FILE.unlink(missing_ok=True)
+    account_settings.personal(CONFIG_FILE).unlink(missing_ok=True)
