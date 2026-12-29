@@ -398,7 +398,7 @@ def complete_session(
             raise Conflict("本轮问题数未达到预期，请先补齐主问题")
         ts = now()
         con.execute(
-            "UPDATE sessions SET status='completed', completed_at=?, end_reason=? WHERE id=?",
+            "UPDATE sessions SET status='completed', completed_at=?, end_reason=?, report_status='queued' WHERE id=?",
             (ts, form.end_reason, session["id"]),
         )
         return {"status": "completed", "end_reason": form.end_reason}

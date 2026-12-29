@@ -24,6 +24,9 @@ export interface Answer {
   answer: string
   actions: string[]
   results: Evidence[]
+  attachment?: string
+  context?: { completed_session?: string; stage?: string; round?: number }
+  feedback?: string
   finished?: boolean
   train?: boolean
   answer_mode?: 'model' | 'rules+intent' | 'rules'

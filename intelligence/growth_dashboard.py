@@ -1,0 +1,196 @@
+"""成长中心只读视图与单进程 SQLite 报告队列。"""
+
+import asyncio
+import json
+import logging
+from contextlib import asynccontextmanager, suppress
+
+from fastapi import APIRouter, Depends
+
+import db
+import growth
+import interview_chat
+import llm
+import rubrics
+from auth import get_current_user
+from errors import Conflict, NotFound
+
+router = APIRouter(prefix="/v1/growth", tags=["growth"])
+log = logging.getLogger(__name__)
+ENABLE_WORKER = True
+
+
+def recover():
+    # 单进程本地服务重启后仅恢复未完成任务，绝不批量补跑历史场次。
+    with db.connect() as con:
+        con.execute(
+            "UPDATE sessions SET report_status='queued' WHERE report_status='running' AND report_json IS NULL"
+        )
+
+
+async def process_one():
+    with db.connect() as con:
+        row = con.execute("""SELECT id, public_id, user_id FROM sessions
+            WHERE status='completed' AND report_status='queued' AND report_json IS NULL
+            ORDER BY completed_at, id LIMIT 1""").fetchone()
+        if not row:
+            return False
+        answered = con.execute(
+            "SELECT 1 FROM session_turns WHERE session_id=? AND answer_status='answered' AND trim(answer)<>'' LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+        if not answered or not llm.configured():
+            con.execute(
+                "UPDATE sessions SET report_status=? WHERE id=? AND report_status='queued'",
+                ("unconfigured" if answered else "insufficient", row["id"]),
+            )
+            return True
+    try:
+        await growth.generate_report(
+            row["public_id"], {"id": row["user_id"], "role": "user"}
+        )
+    except Exception as exc:
+        log.warning("面试报告未完成：%s", type(exc).__name__)
+    return True
+
+
+async def _run():
+    while True:
+        try:
+            if await process_one():
+                await asyncio.sleep(0.1)
+                continue
+        except Exception as exc:
+            log.warning("报告队列暂时不可用：%s", type(exc).__name__)
+        await asyncio.sleep(2)
+
+
+@asynccontextmanager
+async def worker():
+    if not ENABLE_WORKER:
+        yield
+        return
+    recover()
+    task = asyncio.create_task(_run())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+SUMMARY = """SELECT s.id,s.public_id,s.module,s.mode,s.completed_at,s.report_status,
+    s.rubric_version,p.name AS project,s.report_json,
+    count(t.id) AS total,count(t.parent_id) AS followups,
+    sum(CASE WHEN t.answer_status='answered' AND trim(t.answer)<>'' THEN 1 ELSE 0 END) AS answered,
+    max(CASE WHEN t.audio_evidence IS NOT NULL THEN 1 ELSE 0 END) AS audio
+    FROM sessions s LEFT JOIN projects p ON p.id=s.project_id AND p.user_id=s.user_id
+    LEFT JOIN session_turns t ON t.session_id=s.id WHERE s.status='completed' AND s.user_id=? """
+
+
+def _summary(row):
+    data = dict(row)
+    report = json.loads(data.pop("report_json") or "{}")
+    data.pop("id")
+    data.pop("audio")
+    data["score"] = report.get("score")
+    data["coverage"] = report.get("coverage")
+    data["report_status"] = (
+        "ready"
+        if report
+        else (
+            "insufficient"
+            if not data["answered"]
+            else data["report_status"] or "pending"
+        )
+    )
+    return data
+
+
+def _owned(con, public_id, user):
+    row = con.execute(
+        SUMMARY + " AND s.public_id=? GROUP BY s.id", (user["id"], public_id)
+    ).fetchone()
+    if not row:
+        raise NotFound("未找到已完成的面试")
+    return row
+
+
+@router.get("/overview")
+def overview(user: dict = Depends(get_current_user)):
+    with db.connect() as con:
+        rows = con.execute(
+            SUMMARY + " GROUP BY s.id ORDER BY s.completed_at DESC,s.id DESC",
+            (user["id"],),
+        )
+        return {
+            "sessions": [_summary(r) for r in rows],
+            "configured": llm.configured(),
+            "rubrics": rubrics.RUBRICS,
+        }
+
+
+@router.post("/reports/{public_id}/generate")
+def enqueue(public_id: str, user: dict = Depends(get_current_user)):
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = _owned(con, public_id, user)
+        state = _summary(row)["report_status"]
+        if state in ("queued", "running", "ready"):
+            return {"status": state}
+        if not row["answered"]:
+            raise Conflict("没有有效作答，无法生成报告")
+        if not llm.configured():
+            raise Conflict("请先配置文本模型")
+        con.execute(
+            "UPDATE sessions SET report_status='queued' WHERE id=?", (row["id"],)
+        )
+    return {"status": "queued"}
+
+
+@router.get("/reports/{public_id}")
+def detail(public_id: str, user: dict = Depends(get_current_user)):
+    with db.connect() as con:
+        row = _owned(con, public_id, user)
+        report = json.loads(row["report_json"] or "{}")
+        turns = []
+        for t in con.execute(
+            "SELECT question_id,chain_id,parent_id,question,answer,answer_status,analysis FROM session_turns WHERE session_id=? ORDER BY id",
+            (row["id"],),
+        ):
+            turn = dict(t)
+            analysis = turn.pop("analysis")
+            turn["feedback"] = (
+                interview_chat.feedback(analysis)
+                if analysis and t["answer_status"] == "answered"
+                else ""
+            )
+            turns.append(turn)
+        items = report.get("items", [])
+        if not report and row["report_status"] == "needs_review":
+            for score in con.execute(
+                "SELECT chain_id,dimension,level,quotes,met,missing,reason,null_reason FROM scores WHERE session_id=?",
+                (row["id"],),
+            ):
+                item = dict(score)
+                for k in ("quotes", "met", "missing"):
+                    item[k] = json.loads(item[k] or "[]")
+                items.append(item)
+    levels = {}
+    for item in items:
+        if item.get("level") is not None:
+            levels.setdefault(item["dimension"], []).append(item["level"])
+    valid = rubrics.effective_levels(
+        row["module"],
+        {k: sum(v) / len(v) for k, v in levels.items()},
+        audio_evidence=True if row["audio"] else None,
+    )
+    return {
+        **_summary(row),
+        "turns": turns,
+        "items": items,
+        "dimensions": {k: round(v * 25, 1) for k, v in valid.items()},
+        "weaknesses": report.get("weaknesses", []),
+        "next_step": (report.get("history") or {}).get("next_step", ""),
+    }

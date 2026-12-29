@@ -94,7 +94,7 @@ def _bank_sources(con, user_id, max_difficulty=None):
 
 async def _ask_main(con, session, user, turns, profile, sources, asked):
     # 知识库联合检索：优先以已问问题/画像方向为检索词（多源联合检索，结果可溯源）
-    query = asked[-1] if asked else ""
+    query = asked[-1] if asked else (profile or {}).get("practice_request", "")
     if not query and profile and profile.get("resume") and profile["resume"].get("profile"):
         query = str(profile["resume"]["profile"].get("direction") or "")
     knowledge_sources = _knowledge_sources(con, user["id"], query)
@@ -138,6 +138,8 @@ async def _ask_main(con, session, user, turns, profile, sources, asked):
 
 async def next_step(con, session, user, turns, form) -> dict:
     profile = _profile_target(con, user["id"])
+    if form.focus:
+        profile = {**(profile or {}), "practice_request": form.focus}
     sources = _bank_sources(con, user["id"])
 
     if not turns:

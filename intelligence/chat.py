@@ -662,20 +662,23 @@ def growth(msg, records):
             "这里还没有你的作答记录。先去智能面试训练中心答一题，回来后我可以调出你的原话，帮你安排下一次练习。",
             train=True,
         )
-    kind = next((k for k in ["英语", "专业", "科研"] if k in msg), "")
+    kind = next((k for k in ["英语", "专业", "科研", "综合"] if k in msg), "")
     subset = [r for r in records if not kind or r["kind"] == kind]
     if not subset:
         return reply("还没有这个方向的作答记录。可以先进行一次对应训练。", train=True)
     recent = subset[0]
     advice = {
+        "综合": "按情境、任务、行动和结果重述经历，重点说明自己的具体行动。",
         "科研": "用 10 分钟补写一条个人决策、一个对照条件和一条结果证据，再独立重答。",
         "英语": "用 5 分钟重新组织你的主张与证据，再脱稿复述一次。",
         "专业": "用 10 分钟写一个适用实例和一个反例，再解释两者的关键差别。",
     }[recent["kind"]]
+    if recent.get("feedback"):
+        advice = recent["feedback"]
     body = f"已记录 {len(subset)} 次{kind}作答。最近一次是{recent['kind']}练习。\n\n原题：{recent['question']}\n你的回答：{recent['answer']}\n\n下一步建议：{advice}"
     return reply(
         body,
         train=True,
         heading="本机作答回顾",
-        actions=["只看科研练习", "回顾英语作答"],
+        actions=["只看科研练习", "回顾英语作答", "科研面试报告"],
     )

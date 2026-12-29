@@ -99,7 +99,9 @@ async def _score_session(con, session, user) -> dict:
     turns = con.execute(
         "SELECT * FROM session_turns WHERE session_id=? ORDER BY id", (session["id"],)
     ).fetchall()
-    chains = [_turn_payload(t) for t in turns]
+    chains = [_turn_payload(t) for t in turns if t["answer_status"] == "answered" and (t["answer"] or "").strip()]
+    if not chains:
+        raise Conflict("没有有效作答，无法评分")
     sources = []
     if session["project_id"] is not None:
         sources = _project_sources(con, session["project_id"])
@@ -124,6 +126,13 @@ async def _score_session(con, session, user) -> dict:
     # 同链同维度仅一条（设计文档要求），重复则视为模型输出异常
     seen = set()
     for item in data.items:
+        if item.dimension not in rubric or not any(t["chain_id"] == item.chain_id for t in chains):
+            raise ExternalServiceError("评分维度或追问链与本场面试不一致")
+        if not audio_evidence and item.dimension in rubrics.AUDIO_ONLY_DIMENSIONS:
+            item.level = None
+            item.null_reason = "未提供语音证据"
+            item.reason = item.null_reason
+            item.met, item.missing, item.quotes = [], [], []
         key = (item.chain_id, item.dimension)
         if key in seen:
             raise ExternalServiceError("评分结果同一追问链同一维度重复，转人工核对")
@@ -160,7 +169,9 @@ async def _score_session(con, session, user) -> dict:
     result = rubrics.score(rubric_key, levels, audio_evidence=audio_evidence)
     return {
         "items": data.model_dump(mode="json")["items"],
-        "unassessed": list(data.unassessed),
+        "unassessed": [d for d in rubric if d not in result["effective"]],
+        "next_step": data.next_step,
+        "dimensions": {d: round(v * 25, 1) for d, v in result["effective"].items()},
         "score": result["score"],
         "coverage": result["coverage"],
         "prompt_version": outcome.version,
@@ -302,7 +313,7 @@ async def _history_for_project(con, project_id, exclude_session_id=None):
     return history
 
 
-async def generate_report(public_id: str, user: dict) -> dict:
+async def _build_report(public_id: str, user: dict) -> dict:
     """生成场次报告：P05 评分 → P06 诊断 → P07 历史对比，快照存 sessions.report_json。"""
     with db.connect() as con:
         session = sessions.get_session(con, public_id, user)
@@ -311,10 +322,19 @@ async def generate_report(public_id: str, user: dict) -> dict:
         project = con.execute(
             "SELECT * FROM projects WHERE id=?", (session["project_id"],)
         ).fetchone() if session["project_id"] else None
-        if not project:
-            raise Conflict("场次没有关联项目")
-        # P05
         scoring = await _score_session(con, session, user)
+        # 不能在等待外部模型时占用 SQLite 写锁。
+        con.commit()
+        if not project:
+            report = {
+                **scoring, "session_id": public_id, "module": session["module"],
+                "mode": session["mode"], "status": "ready", "created_at": now(),
+                "history": {"next_step": scoring["next_step"]}, "weaknesses": [],
+                "prompt_versions": {"P05": scoring["prompt_version"]},
+            }
+            con.execute("UPDATE sessions SET report_json=?, report_status='ready' WHERE id=?",
+                        (json.dumps(report, ensure_ascii=False), session["id"]))
+            return report
         # P06
         try:
             diagnosis = await _diagnose(con, session, project, user, scoring["items"])
@@ -324,6 +344,7 @@ async def generate_report(public_id: str, user: dict) -> dict:
             )
             con.commit()  # 异常路径下连接事务默认回滚，先提交评分与状态
             raise ExternalServiceError(f"评分已生成，但薄弱点诊断失败：{err.detail}") from err
+        con.commit()
         # P07
         history = await _history_for_project(con, project["id"], exclude_session_id=public_id)
         retests = [
@@ -371,6 +392,7 @@ async def generate_report(public_id: str, user: dict) -> dict:
             "score": scoring["score"],
             "coverage": scoring["coverage"],
             "items": scoring["items"],
+            "dimensions": scoring["dimensions"],
             "unassessed": scoring["unassessed"],
             "weaknesses": diagnosis["weaknesses"],
             "clarified_points": diagnosis["clarified_points"],
@@ -387,6 +409,24 @@ async def generate_report(public_id: str, user: dict) -> dict:
             (json.dumps(report, ensure_ascii=False), session["id"]),
         )
     return report
+
+
+async def generate_report(public_id: str, user: dict) -> dict:
+    """正式报告按场次缓存。后台和显式请求共用同一原子领取入口。"""
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = sessions.get_session(con, public_id, user)
+        if row["report_json"]:
+            return json.loads(row["report_json"])
+        if row["status"] != "completed" or row["report_status"] == "running":
+            raise Conflict("面试尚未结束或报告正在生成")
+        con.execute("UPDATE sessions SET report_status='running' WHERE id=?", (row["id"],))
+    try:
+        return await _build_report(public_id, {"id": row["user_id"], "role": "user"})
+    except Exception:
+        with db.connect() as con:
+            con.execute("UPDATE sessions SET report_status='failed' WHERE id=? AND report_status='running'", (row["id"],))
+        raise
 
 
 @router.post("/sessions/{public_id}/report")

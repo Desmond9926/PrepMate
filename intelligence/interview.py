@@ -15,7 +15,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import app_config
 import db
@@ -112,7 +112,7 @@ async def _first_question(con, session, project, user, sources, turns):
     )
     data = outcome.data
     known_ids = {p["public_id"] for p in points}
-    chosen_point_id = data.point_id if data.point_id in known_ids else unused[0]["public_id"]
+    chosen_point_id = data.point_id if data.point_id in known_ids - used_point_ids else unused[0]["public_id"]
     question_id = sessions.next_question_id(con, session["id"])
     chain_id = sessions.next_chain_id(con, session["id"])
     form = sessions.TurnPut(
@@ -135,6 +135,7 @@ async def _first_question(con, session, project, user, sources, turns):
 
 class NextForm(BaseModel):
     skip: bool = False
+    focus: str = Field("", max_length=18100)
 
 
 @router.post("/projects/{public_id}/profile")
@@ -348,7 +349,7 @@ async def _research_next(con, session, user, turns, form: NextForm):
         (json.dumps(data.model_dump(mode="json"), ensure_ascii=False), last["id"]),
     )
     # 后端强制：跳过或达到追问上限时禁止继续追问同一考点（设计文档硬约束）
-    if data.action == "followup" and (skip or used >= max_followups):
+    if data.action == "switch" or (data.action == "followup" and (skip or used >= max_followups)):
         has_unused = con.execute(
             "SELECT 1 FROM points p WHERE p.project_id=? AND p.public_id NOT IN "
             "(SELECT point_id FROM session_turns WHERE session_id=? AND parent_id IS NULL)",

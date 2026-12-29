@@ -28,7 +28,8 @@ SYSTEM_TASK = """先合并同一追问链，再逐维度评价。每条链同一
       "null_reason": "仅 level 为 null 时填写原因"
     }
   ],
-  "unassessed": ["未覆盖的维度"]
+  "unassessed": ["未覆盖的维度"],
+  "next_step": "针对最重要的不足，给出一条具体、可执行的练习建议"
 }
 level 为 0 至 4 的整数；证据不足时 level 为 null 且必填 null_reason；
 dimension 必须取自输入量表（rubric）中的维度名；同一链同一维度只输出一条记录。"""
@@ -63,6 +64,7 @@ class Item(BaseModel):
 class Output(BaseModel):
     items: list[Item]
     unassessed: list[str] = Field(default_factory=list)
+    next_step: str = ""
 
 
 register(

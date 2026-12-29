@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch, type Component } from 'vue'
+import { defineAsyncComponent, computed, nextTick, onMounted, onUnmounted, reactive, ref, watch, type Component } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   Top,
   EditPen,
+  Paperclip,
+  Close,
   ChatLineRound,
   Plus,
   FolderOpened,
@@ -16,7 +18,6 @@ import {
   Connection,
   List,
   Reading,
-  Timer,
   DataLine,
   RefreshRight,
   User,
@@ -24,7 +25,6 @@ import {
   Fold,
   Search,
   Notebook,
-  Brush,
   Star,
 } from '@element-plus/icons-vue'
 import { api, message } from './api'
@@ -38,6 +38,16 @@ import EvidenceCard from './EvidenceCard.vue'
 import Campus from './Campus.vue'
 import Logo from './Logo.vue'
 import IntelLibrary from './IntelLibrary.vue'
+
+import type { Summary } from './growth/types'
+const GrowthCenter = defineAsyncComponent(() => import('./growth/GrowthCenter.vue'))
+const growthPage = ref('overview')
+const recentReports = ref<Summary[]>([])
+const growthRefresh = ref(0)
+function openGrowth(page = 'overview') {
+  growthPage.value = page
+  switchCenter('growth')
+}
 
 interface Mode {
   id: Center
@@ -69,35 +79,28 @@ const modes: Mode[] = [
     name: '智能面试训练中心',
     icon: Microphone,
     title: '今天想练习什么？',
-    intro: '从科研、英语或专业知识中选个方向，回答一道面试题，再试试追问。',
+    intro: '告诉我想练的方向和难度。你可以随时跳过或结束。面试结束后会自动调用已配置的模型生成报告，可能产生费用。',
     placeholder: '比如：我想练习用英语介绍科研项目…',
     suggestions: [
       [Reading, '科研经历', '开始科研经历面试'],
       [ChatLineRound, '英语面试', '用英语面试我'],
       [Notebook, '专业知识', '开始专业知识训练'],
+      [User, '综合素质', '开始综合素质面试'],
     ],
-    tip: '练习记录可在个人能力成长中心回顾',
+    tip: 'AI 面试会将练习内容和相关资料发送至已配置的模型，请勿提供敏感信息',
   },
   {
     id: 'growth',
     name: '个人能力成长中心',
     icon: TrendCharts,
-    title: '一起回顾你的练习吧',
-    intro: '从你在面试训练中的真实作答出发，回看原题和回答，安排下一步练习。',
-    placeholder: '比如：回顾我上一次科研面试的表现…',
-    suggestions: [
-      [Timer, '最近一次作答', '回顾最近一次作答'],
-      [DataLine, '科研练习记录', '回顾科研练习'],
-      [Brush, '英语提升建议', '下次英语面试怎么练？'],
-    ],
-    tip: '回顾仅使用本机保存的面试作答',
+    title: '成长概览', intro: '', placeholder: '', suggestions: [], tip: '',
   },
 ]
 const modeOf = (id: Center) => modes.find((m) => m.id === id)!
 const center = ref<Center>('intel')
 const mode = computed(() => modeOf(center.value))
 function blank() {
-  return { id: '', turns: [] as Turn[], input: '', pending: '', failed: '', error: '', online: true }
+  return { file: null as File | null, id: '', turns: [] as Turn[], input: '', pending: '', failed: '', error: '', online: true }
 }
 const rooms = reactive({ intel: blank(), interview: blank(), growth: blank() })
 const room = computed(() => rooms[center.value])
@@ -146,6 +149,7 @@ function switchCenter(id: Center) {
   scrollToLast(true)
 }
 function start(id: Center = center.value) {
+  if (id === 'growth') return openGrowth()
   if (rooms[id].pending || loading.value) {
     ElMessage.info('请等本轮对话结束')
     return
@@ -157,7 +161,10 @@ function start(id: Center = center.value) {
 async function refreshHistory() {
   if (!currentUser.value) return
   try {
-    history.value = await api<Conversation[]>('/chats')
+    const owner = currentUser.value?.id
+    if (!owner) return
+    const list = await api<Conversation[]>('/chats')
+    if (owner === currentUser.value?.id) history.value = list.filter(c => c.center !== 'growth')
   } catch (e) {
     ElMessage.warning('对话记录加载失败：' + message(e))
   }
@@ -191,7 +198,9 @@ async function openChat(c: Conversation) {
   }
   loading.value = true
   try {
+    const owner = currentUser.value?.id
     const detail = await api<ConversationDetail>('/chats/' + c.id)
+    if (owner !== currentUser.value?.id) return
     rooms[detail.center] = {
       ...blank(),
       id: detail.id,
@@ -208,7 +217,8 @@ async function openChat(c: Conversation) {
 }
 async function remove(c: Conversation) {
   if (loading.value || rooms[c.center].pending) return
-  if (!window.confirm('删除这段对话及其中的作答记录？此操作无法撤销。')) return
+  const notice = c.center === 'interview' ? '删除这段对话？独立保存的面试场次、项目和报告仍会保留。' : '删除这段对话？此操作无法撤销。'
+  if (!window.confirm(notice)) return
   loading.value = true
   try {
     await api('/chats/' + c.id, 'DELETE')
@@ -240,6 +250,15 @@ function openLogin() {
   closeMobile()
   loginPanel.value = true
 }
+watch(() => currentUser.value?.id, () => {
+  recentReports.value = []
+  growthPage.value = 'overview'
+  history.value = []
+  for (const m of modes) rooms[m.id] = blank()
+  studio.value = { drafts: [], done: [], model_enabled: false }
+  archivePanel.value = false
+  panel.value = false
+})
 function doLogout() {
   logout()
   refreshVoice()
@@ -272,24 +291,92 @@ async function toggle(id: string) {
     ElMessage.error(message(e))
   }
 }
+const picker = ref<HTMLInputElement>()
+const canAttach = computed(() => {
+  if (center.value === 'intel') return true
+  const ctx = room.value.turns.at(-1)?.reply.context
+  return !ctx?.round && (!ctx?.stage || ['material', 'review'].includes(ctx.stage))
+})
+const previewUrl = ref('')
+watch(() => room.value.file, (file, _, onCleanup) => {
+  previewUrl.value = ''
+  if (!file || !/\.(png|jpe?g|webp)$/i.test(file.name)) return
+  const url = URL.createObjectURL(file)
+  previewUrl.value = url
+  onCleanup(() => URL.revokeObjectURL(url))
+})
+function pasteAttachment(event: ClipboardEvent) {
+  const data = event.clipboardData
+  if (!data || event.defaultPrevented || !currentUser.value || center.value === 'growth' ||
+    panel.value || archivePanel.value || loginPanel.value || modelPanel.value || voicePanel.value) return
+  if (event.target instanceof HTMLElement && event.target !== input.value &&
+    event.target.closest('input,textarea,[contenteditable=true],[role=dialog]')) return
+  const files = data.files.length ? Array.from(data.files) : Array.from(data.items || [])
+    .filter(item => item.kind === 'file').map(item => item.getAsFile()).filter((f): f is File => !!f)
+  if (!files.length) return
+  event.preventDefault()
+  selectFile(files)
+}
+function selectFile(files?: FileList | File[] | null) {
+  if (!files?.length) return
+  if (room.value.pending || loading.value) return ElMessage.info('请等待当前请求完成后再添加附件')
+  if (!canAttach.value) return ElMessage.info('请在开始面试或补充科研材料时添加附件')
+  let f = files[0]
+  const ext = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' }[f.type]
+  if (ext && !/\.(png|jpe?g|webp)$/i.test(f.name)) {
+    f = new File([f], `剪贴板图片.${ext}`, { type: f.type })
+  }
+  if (files.length !== 1) return ElMessage.warning('每次请选择一个附件')
+  if (!/\.(pdf|docx|pptx|txt|png|jpe?g|webp)$/i.test(f.name)) return ElMessage.warning('支持 PNG、JPG、WebP、文字 PDF、DOCX、PPTX 和 UTF-8 TXT')
+  if (!f.size || f.size > 8 * 1024 * 1024) return ElMessage.warning('请选择非空且不超过 8 MB 的文件')
+  room.value.file = f
+  room.value.error = room.value.failed = ''
+  focusEditor()
+}
+function pickFile() {
+  if (!picker.value) return
+  selectFile(picker.value.files)
+  picker.value.value = ''
+}
+function removeFile() {
+  const current = room.value
+  current.file = null
+  if (current.failed && !current.input) current.input = current.failed
+  current.failed = current.error = ''
+}
 async function send(text = room.value.input) {
   const current = room.value,
     target = center.value,
-    question = text.trim()
+    file = current.file,
+    question = text.trim() || (file ? (target === 'intel' ? '请概括附件要点' : '根据附件开始科研面试') : '')
   if (!question || current.pending || loading.value) return
   current.pending = question
   current.failed = current.error = ''
   if (text === current.input) current.input = ''
   scrollToLast()
   try {
-    const turn = await api<Turn>('/chat', 'POST', {
+    let turn: Turn
+    if (file) {
+      const form = new FormData()
+      form.append('file', file)
+      form.append('message', question)
+      form.append('center', target)
+      if (current.id) form.append('chat_id', current.id)
+      turn = await api<Turn>('/chat/attachment', 'POST', form)
+      if (target === 'interview') current.file = null
+    } else turn = await api<Turn>('/chat', 'POST', {
       center: target,
       chat_id: current.id || null,
       message: question,
       online: target === 'intel' && current.online,
     })
+    if (current !== rooms[target]) return
     current.id = turn.chat_id
     current.turns.push(turn)
+    if (target === 'interview' && turn.reply.finished) {
+      growthPage.value = 'overview'
+      growthRefresh.value++
+    }
     refreshHistory()
   } catch (e) {
     current.failed = question
@@ -328,6 +415,7 @@ watch(
   { immediate: true },
 )
 onMounted(() => {
+  window.addEventListener('paste', pasteAttachment)
   // 全部功能强制登录：先恢复登录态，再加载个人数据；未登录直接弹出登录/注册面板。
   restoreSession().then(() => {
     if (!currentUser.value) {
@@ -348,7 +436,10 @@ function onAuthChanged() {
     refreshStudio()
   }
 }
-onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
+onUnmounted(() => {
+  narrow.removeEventListener('change', resizeSidebar)
+  window.removeEventListener('paste', pasteAttachment)
+})
 </script>
 
 <template>
@@ -361,6 +452,20 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
           <Fold />
         </button>
       </div>
+      <template v-if="center === 'growth' && currentUser">
+        <button class="new-chat" @click="start('interview')"><Plus />开始新面试</button>
+        <div class="recent">个人成长</div>
+        <div class="history-line" :class="{selected:growthPage === 'overview'}"><button class="past" @click="openGrowth()"><DataLine />成长概览</button></div>
+        <div class="history-line" :class="{selected:growthPage === 'reports'}"><button class="past" @click="openGrowth('reports')"><Document />面试报告</button></div>
+        <div class="recent">最近面试</div>
+        <div class="history">
+          <div v-if="!recentReports.length" class="no-history">暂无已完成的面试</div>
+          <div v-for="r in recentReports" :key="r.public_id" class="history-line" :class="{selected:growthPage === r.public_id}">
+            <button class="past" @click="openGrowth(r.public_id)"><Reading /><span>{{r.module}} · {{new Date(r.completed_at).toLocaleDateString('zh-CN')}}</span></button>
+          </div>
+        </div>
+      </template>
+      <template v-else>
       <button class="new-chat" @click="start()"><Plus />新对话</button>
       <button class="manage archive-entry" @click="openArchive()">
         <Collection />我的情报库<span>已归档内容</span>
@@ -386,6 +491,7 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
           </button>
         </div>
       </div>
+      </template>
       <div class="side-foot">
         <button class="manage" @click="openStudio">
           <FolderOpened />资料管理<span v-if="studio.drafts.length"
@@ -435,12 +541,12 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
             :key="m.id"
             :class="{ active: m.id === center }"
             :aria-current="m.id === center ? 'page' : undefined"
-            @click="switchCenter(m.id)"
+            @click="m.id === 'growth' ? openGrowth() : switchCenter(m.id)"
           >
             <component :is="m.icon" />{{ m.name }}<i v-if="rooms[m.id].pending"></i>
           </button>
         </nav>
-        <div class="top-actions">
+        <div v-if="center !== 'growth'" class="top-actions">
           <button
             class="icon-button"
             title="我的情报库"
@@ -456,16 +562,20 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
           ><EditPen /></button>
         </div>
       </header>
-      <section :class="['stage', { welcome }]">
+      <GrowthCenter v-if="center === 'growth'" :key="currentUser.id" v-model:page="growthPage"
+        :refresh="growthRefresh" :configured="studio.model_enabled" @recent="recentReports = $event"
+        @train="start('interview')" @settings="openModelSettings" />
+      <section v-else :class="['stage', { welcome }]">
         <div v-if="welcome" class="hero">
           <Campus />
           <h1>{{ mode.title }}</h1>
           <p>{{ mode.intro }}</p>
+          <p v-if="center === 'interview' && !studio.model_enabled">未配置文本模型，仅提供本地模拟练习。请联系管理员打开「模型设置」。</p>
         </div>
         <div v-else class="stream" ref="stream" role="log" aria-label="对话内容" aria-live="polite">
           <div class="thread measure">
             <article v-for="(turn, i) in room.turns" :key="turn.id">
-              <div class="question">{{ turn.message }}</div>
+              <div class="question"><span v-if="turn.reply.attachment" class="sent-file"><Paperclip />{{ turn.reply.attachment }}</span>{{ turn.message }}</div>
               <div class="response">
                 <Logo />
                 <div class="content">
@@ -486,8 +596,13 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
                       @click="openArchive(turn.intel_id!)"
                     >查看归档</button>
                     <span v-if="turn.reply.answer_mode === 'model'" class="model-mark">模型辅助</span>
+                    <span v-if="center === 'interview' && turn.reply.answer_mode === 'rules'" class="model-mark">本地规则 · 未调用模型</span>
                     <time :datetime="turn.created">{{ turn.reply.status ? '查询于 ' : '' }}{{ date(turn.created) }}</time>
                   </div>
+                  <details v-if="turn.reply.feedback" class="feedback">
+                    <summary>上一题 · AI 点评</summary>
+                    <p class="answer">{{ turn.reply.feedback }}</p>
+                  </details>
                   <h2 v-if="turn.reply.heading">{{ turn.reply.heading }}</h2>
                   <p class="answer">{{ turn.reply.answer }}</p>
                   <div class="sources" v-if="turn.reply.results.length">
@@ -511,8 +626,8 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
                     <button v-if="turn.reply.train" @click="start('interview')">
                       <Microphone />开始新的面试
                     </button>
-                    <button v-if="turn.reply.finished" @click="switchCenter('growth')">
-                      <TrendCharts />去个人能力成长中心
+                    <button v-if="turn.reply.finished" @click="openGrowth(turn.reply.context?.completed_session || 'overview')">
+                      <TrendCharts />查看面试报告
                     </button>
                     <button
                       v-if="turn.reply.status && room.online"
@@ -528,7 +643,7 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
             <article v-if="room.pending || room.failed">
               <div class="question">{{ room.pending || room.failed }}</div>
               <div v-if="room.pending" class="pending">
-                <Logo />{{ center === 'intel' && room.online ? '正在查找相关资料' : '正在整理回复'
+                <Logo />{{ room.file ? '正在分析附件' : center === 'intel' && room.online ? '正在查找相关资料' : center === 'interview' ? '正在处理面试，请稍候' : '正在整理回复'
                 }}<span class="dots"><i></i><i></i><i></i></span>
               </div>
               <div v-else role="alert" class="failure">
@@ -539,13 +654,22 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
           </div>
         </div>
         <div class="compose measure">
-          <form class="composer" @submit.prevent="send()">
+          <form class="composer" @submit.prevent="send()" @dragover.prevent @drop.prevent="selectFile($event.dataTransfer?.files)">
+            <div v-if="room.file" class="file-preview">
+              <img v-if="previewUrl" :src="previewUrl" alt="待发送图片预览" />
+              <Document v-else />
+              <div><strong>{{ room.file.name }}</strong>
+                <small>{{ Math.ceil(room.file.size / 1024) }} KB · {{ center === 'intel' ? '仅分析附件，后续提问将继续携带，移除后恢复检索' : '用于面试出题，未指定方向时默认科研面试' }}</small>
+                <small>{{ previewUrl ? '发送图片需要支持识图的模型' : '发送后正文将交给已配置的模型' }}，请先移除敏感信息。</small>
+              </div>
+              <button type="button" :disabled="!!room.pending" aria-label="移除附件" @click="removeFile"><Close /></button>
+            </div>
             <textarea
               ref="input"
               v-model="room.input"
               :rows="welcome ? 2 : 1"
               :placeholder="
-                welcome
+                room.file ? (center === 'intel' ? '想了解附件中的哪些内容？' : '例如：根据简历开始英语面试') : welcome
                   ? mode.placeholder
                   : room.pending
                     ? '可以先写下一个问题…'
@@ -558,8 +682,11 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
               @keydown.enter="onEnter"
             ></textarea>
             <div class="tools">
+              <input ref="picker" type="file" hidden accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,.webp" @change="pickFile" />
+              <button v-if="canAttach" class="attach-btn" type="button" aria-label="上传附件" :disabled="!!room.pending || loading"
+                title="选择、拖放或 Ctrl+V 粘贴一个附件：PNG、JPG、WebP、文字 PDF、DOCX、PPTX、UTF-8 TXT，最大 8 MB、正文 16000 字" @click="picker?.click()"><Paperclip /></button>
               <button
-                v-if="center === 'intel'"
+                v-if="center === 'intel' && !room.file"
                 type="button"
                 :class="['web-toggle', { on: room.online }]"
                 :disabled="!!room.pending"
@@ -583,14 +710,14 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
                   <path d="M3 9h18M3 15h18" /></svg
                 >{{ room.online ? '联网检索' : '仅本地资料' }}<i v-if="room.online"></i>
               </button>
-              <span v-else class="mode-label"><component :is="mode.icon" />{{ mode.name }}</span>
+              <span v-else class="mode-label"><component :is="mode.icon" />{{ center === 'intel' ? '附件解读' : mode.name }}</span>
               <span class="key-hint">{{
-                room.input.length > 1700 ? `${room.input.length} / 2000` : 'Shift + Enter 换行'
+                room.input.length > 1700 ? `${room.input.length} / 2000` : canAttach ? 'Ctrl + V 粘贴附件' : 'Shift + Enter 换行'
               }}</span>
               <button
                 class="send"
                 type="submit"
-                :disabled="!room.input.trim() || !!room.pending || loading"
+                :disabled="(!room.input.trim() && !room.file) || !!room.pending || loading"
                 title="发送（Enter）"
                 aria-label="发送"
               >
@@ -598,7 +725,7 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
               </button>
             </div>
           </form>
-          <div v-if="welcome" class="suggestions">
+          <div v-if="welcome && !room.file" class="suggestions">
             <button
               v-for="[icon, label, question] in mode.suggestions"
               :key="label"
@@ -609,7 +736,7 @@ onUnmounted(() => narrow.removeEventListener('change', resizeSidebar))
           </div>
         </div>
       </section>
-      <footer>{{ mode.tip }}</footer>
+      <footer v-if="center !== 'growth'">{{ mode.tip }}</footer>
     </main>
     <section v-else class="lock-screen">
       <div class="hero">

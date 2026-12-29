@@ -55,7 +55,7 @@ def _headers(config: Settings) -> dict[str, str]:
 
 
 def _payload(
-    config: Settings, messages: list[dict[str, str]], json_mode: bool
+    config: Settings, messages: list[dict[str, Any]], json_mode: bool
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": config.model,
@@ -118,7 +118,7 @@ def _decode(response: httpx.Response) -> dict[str, Any]:
 
 
 def json_sync(
-    messages: list[dict[str, str]], timeout: float | None = None
+    messages: list[dict[str, Any]], timeout: float | None = None
 ) -> dict[str, Any]:
     config = settings()
     if config is None:
@@ -148,7 +148,7 @@ def json_sync(
 
 
 async def json_async(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     timeout: float | None = None,
     *,
     config: Settings | None = None,

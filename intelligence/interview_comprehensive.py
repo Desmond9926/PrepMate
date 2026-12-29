@@ -69,8 +69,10 @@ def _context(con, user_id):
     return target, profile_payload, confirmed_facts, sources
 
 
-async def _ask_main(con, session, user, turns, asked):
+async def _ask_main(con, session, user, turns, asked, focus):
     target, profile_payload, confirmed_facts, sources = _context(con, user["id"])
+    if focus:
+        profile_payload = {**(profile_payload or {}), "practice_request": focus}
     outcome = await _call_prompt(
         "P13",
         {
@@ -108,7 +110,7 @@ async def _ask_main(con, session, user, turns, asked):
 
 async def next_step(con, session, user, turns, form) -> dict:
     if not turns:
-        row, version = await _ask_main(con, session, user, [], [])
+        row, version = await _ask_main(con, session, user, [], [], form.focus)
         return {
             "action": "first_question",
             "question_id": row["question_id"],
@@ -200,7 +202,7 @@ async def next_step(con, session, user, turns, form) -> dict:
         }
     if data.action == "switch":
         asked = [t["question"] for t in turns]
-        row, version = await _ask_main(con, session, user, turns, asked)
+        row, version = await _ask_main(con, session, user, turns, asked, form.focus)
         return {
             "action": "switch",
             "question_id": row["question_id"],

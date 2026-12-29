@@ -1,6 +1,7 @@
 """PrepMate local demo. SQLite stores conversations and source data. 01 情报中心保持单机演示路径；
 新增多用户认证（/v1/auth）、增量迁移（schema.py）与统一配置（app_config.py）。"""
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -27,9 +28,13 @@ import archive
 import auth
 import banks
 import chat
+import chat_attachments
 import errors
 import growth
+import growth_dashboard
+import intake
 import interview
+import interview_chat
 import interview_comprehensive
 import interview_english
 import interview_knowledge
@@ -104,7 +109,8 @@ async def lifespan(app):
         """)
         schema.migrate(con, db_path=DB if had_data else None)
         archive.initialize(con)
-    yield
+    async with growth_dashboard.worker():
+        yield
 
 
 app = FastAPI(title="PrepMate · 智面", lifespan=lifespan)
@@ -122,6 +128,7 @@ app.include_router(materials.router)
 app.include_router(banks.router)
 app.include_router(interview.router)
 app.include_router(growth.router)
+app.include_router(growth_dashboard.router)
 app.include_router(knowledge.router)
 app.include_router(voice.router)
 
@@ -754,14 +761,64 @@ def interview_records(user_id):
                     "kind": last["kind"],
                     "question": last["question"],
                     "answer": r["message"],
+                    "feedback": response.get("feedback"),
+                    "turn_key": (r["chat_id"], last.get("question_id")),
                 }
             )
+        elif response.get("feedback") and last.get("stage") == "next":
+            for record in reversed(answers):
+                if record.get("turn_key") == (r["chat_id"], last.get("question_id")):
+                    record["feedback"] = response["feedback"]
+                    break
         prior[r["chat_id"]] = response["context"]
     return answers[::-1]
 
 
+_pending_interviews: set[str] = set()
+
+
 @app.post("/v1/chat")
 async def converse(req: chat.ChatRequest, user: dict = Depends(get_current_user)):
+    return await _submit(req, user)
+
+
+@app.post("/v1/chat/attachment")
+async def converse_file(
+    file: Annotated[UploadFile, File()],
+    center: Annotated[str, Form()],
+    message: Annotated[str, Form(max_length=2000)] = "",
+    chat_id: Annotated[str | None, Form(max_length=50)] = None,
+    user: dict = Depends(get_current_user),
+):
+    if center not in ("intel", "interview"):
+        raise HTTPException(422, "该中心不支持附件")
+    name = Path((file.filename or "").replace("\\", "/")).name
+    if not name or len(name) > 250:
+        raise HTTPException(422, "请核对文件名（最多 250 个字符）")
+    raw = await file.read(intake.MAX_BYTES + 1)
+    try:
+        content, image = await asyncio.to_thread(chat_attachments.parse, name, raw)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    default = "请概括附件要点" if center == "intel" else "根据附件开始科研面试"
+    req = chat.ChatRequest(center=center, chat_id=chat_id, message=message.strip() or default, online=False)
+    return await _submit(req, user, (name, content, image))
+
+
+async def _submit(req, user, attachment=None):
+    if req.center != "interview" or not req.chat_id:
+        return await _converse(req, user, attachment)
+    # 同一场次只允许一个在途提交，避免重复写入或重复调用模型。
+    if req.chat_id in _pending_interviews:
+        raise errors.Conflict("该面试正在处理上一条消息，请稍后打开对话")
+    _pending_interviews.add(req.chat_id)
+    try:
+        return await _converse(req, user, attachment)
+    finally:
+        _pending_interviews.discard(req.chat_id)
+
+
+async def _converse(req, user, attachment=None):
     text = req.message.strip()
     if not text:
         raise HTTPException(422, "请输入问题")
@@ -778,10 +835,35 @@ async def converse(req: chat.ChatRequest, user: dict = Depends(get_current_user)
             ).fetchone()
             if last:
                 previous = json.loads(last["reply"])["context"]
-    if req.center == "intel":
+    if attachment:
+        name, content, image = attachment
+        if not llm.configured():
+            raise HTTPException(422, "附件分析需要先配置文本模型")
+        if req.center == "intel":
+            digest = sha256(content.encode()).hexdigest()
+            prior = json.loads(last["reply"]) if last else {}
+            prior_answer = prior.get("answer", "") if prior.get("attachment_hash") == digest else ""
+            body = await chat_attachments.read(text, content, image, prior_answer[:3000])
+            answer = chat.reply(body, heading="附件解读 · 未联网核验", answer_mode="model")
+            answer["attachment_hash"] = digest
+        else:
+            if previous.get("round") or previous.get("stage") not in (None, "material", "review"):
+                raise HTTPException(422, "请在开始面试或补充科研材料时上传附件")
+            if image:
+                content = await chat_attachments.read(
+                    "提取图片中的面试材料与项目细节，保留原文分段。若无可读内容只回答：无可读内容。",
+                    content, True,
+                )
+                if content.rstrip("。") == "无可读内容" or len(content) > 16000:
+                    raise HTTPException(422, "无法提取合适的材料，请上传更清晰的局部截图")
+            answer = await interview_chat.respond(text, previous, user, attachment=(name, content))
+        answer["attachment"] = name
+    elif req.center == "intel":
         answer = await chat.intelligence(req, previous, latest_sources())
     elif req.center == "interview":
-        answer = chat.interview(text, previous)
+        answer = await interview_chat.respond(text, previous, user)
+    elif text in {"科研面试报告", "生成科研面试报告", "查看科研面试报告"}:
+        answer = await interview_chat.research_report(user)
     else:
         answer = chat.growth(text, interview_records(user["id"]))
     ts = now()

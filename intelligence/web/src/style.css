@@ -1409,3 +1409,47 @@ form .switch {
     margin-top: 4px;
   }
 }
+
+.feedback {
+  margin: 10px 0 16px;
+  padding: 10px 14px;
+  border-left: 3px solid #61988c;
+  background: #f3f8f7;
+  border-radius: 4px;
+}
+.feedback summary { cursor: pointer; color: #276656; font-size: 14px; }
+.feedback .answer { margin-top: 8px; font-size: 14px; }
+.attach-btn, .file-preview button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: #f1f6f4;
+  color: #256653;
+}
+.attach-btn:hover, .file-preview button:hover { background: #dceee8; }
+.attach-btn svg, .file-preview svg { width: 19px; flex: none; }
+.file-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #f1f8f5;
+  border-radius: 12px;
+  color: #195d50;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  font-size: 14px;
+}
+.file-preview div { min-width: 0; flex: 1; }
+.file-preview strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-preview small { display: block; margin-top: 3px; color: #516d65; }
+.sent-file { display: flex; align-items: center; gap: 5px; font-size: 13px; margin-bottom: 5px; overflow-wrap: anywhere; }
+.sent-file svg { width: 15px; flex: none; }
+@media (max-width: 440px) {
+  .composer .tools { gap: 5px; }
+  .composer .mode-label { font-size: 12px; padding: 6px; }
+}
+.file-preview img { width: 62px; height: 62px; object-fit: contain; border-radius: 8px; background: white; flex: none; }
