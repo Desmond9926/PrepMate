@@ -3,7 +3,7 @@
 - 独立的配置文件 voice.dat（本机 DPAPI 加密）与独立环境变量 PREPMATE_ASR_*，
   绝不读取或写入文本模型的 model.dat / PREPMATE_MODEL_*，绝不覆盖 DeepSeek 配置；
 - API Key 只出现在本机加密文件或环境变量中，公开接口只返回 has_key；
-- provider：siliconflow（OpenAI 兼容转写接口，默认）与 whisper_local（本地离线，预留，
+- provider：dashscope_realtime（百炼）、siliconflow（OpenAI 兼容转写接口，默认）与 whisper_local（本地离线，预留，
   faster-whisper 为可选依赖，未安装时给出明确错误）。
 """
 
@@ -28,6 +28,7 @@ CONFIG_FILE = (
 
 SILICONFLOW_ENDPOINT = "https://api.siliconflow.cn/v1/audio/transcriptions"
 SILICONFLOW_MODEL = "FunAudioLLM/SenseVoiceSmall"
+DASHSCOPE_MODEL = "qwen-audio-4-asr-streaming"
 
 
 class ConfigError(ValueError):
@@ -39,10 +40,11 @@ class Settings(BaseModel):
         frozen=True, extra="forbid", str_strip_whitespace=True, allow_inf_nan=False
     )
 
-    provider: Literal["siliconflow", "whisper_local"] = "siliconflow"
-    endpoint: str = Field(default=SILICONFLOW_ENDPOINT, min_length=1, max_length=2048)
+    provider: Literal["siliconflow", "dashscope_realtime", "whisper_local"] = "siliconflow"
+    endpoint: str = Field(default=SILICONFLOW_ENDPOINT, max_length=2048)
     model: str = Field(default=SILICONFLOW_MODEL, min_length=1, max_length=200)
     api_key: SecretStr | None = Field(default=None, repr=False)
+    workspace_id: str = Field(default="", max_length=200)
     timeout: float = Field(default=60, ge=10, le=300)
 
     @property
@@ -55,25 +57,35 @@ class Settings(BaseModel):
         return ""
 
 
+def dashscope_endpoint(workspace: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{1,62}", workspace):
+        raise ConfigError("请填写百炼北京地域的业务空间 ID，例如 ws-xxxx。")
+    return f"wss://{workspace}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+
+
 def _env_endpoint() -> str:
+    if os.getenv("PREPMATE_ASR_PROVIDER", "").strip() == "dashscope_realtime":
+        return dashscope_endpoint(os.getenv("PREPMATE_ASR_WORKSPACE", "").strip())
     return os.getenv("PREPMATE_ASR_URL", "").strip() or SILICONFLOW_ENDPOINT
 
 
 def _env_settings() -> Settings | None:
     provider = os.getenv("PREPMATE_ASR_PROVIDER", "").strip()
-    if provider not in ("siliconflow", "whisper_local"):
+    if provider not in ("siliconflow", "dashscope_realtime", "whisper_local"):
         return None
     if provider == "whisper_local":
         endpoint, model = "", os.getenv("PREPMATE_ASR_MODEL", "").strip() or "small"
         return Settings(provider=provider, endpoint=endpoint, model=model)
     endpoint = _env_endpoint()
-    model = os.getenv("PREPMATE_ASR_MODEL", "").strip() or SILICONFLOW_MODEL
+    model_default = DASHSCOPE_MODEL if provider == "dashscope_realtime" else SILICONFLOW_MODEL
+    model = os.getenv("PREPMATE_ASR_MODEL", "").strip() or model_default
     try:
         timeout = max(10.0, min(float(os.getenv("PREPMATE_ASR_TIMEOUT", "60")), 300.0))
     except ValueError:
         timeout = 60.0
     return Settings(
-        provider=provider, endpoint=endpoint, model=model, timeout=timeout
+        provider=provider, endpoint=endpoint, model=model, timeout=timeout,
+        workspace_id=os.getenv("PREPMATE_ASR_WORKSPACE", "").strip(),
     )
 
 
@@ -81,7 +93,10 @@ def current() -> tuple[Settings | None, str]:
     try:
         data = account_settings.active(CONFIG_FILE).read_bytes()
     except FileNotFoundError:
-        config = _env_settings()
+        try:
+            config = _env_settings()
+        except ValueError:
+            return None, "invalid"
         return (config, "env") if config is not None else (None, "none")
     except OSError:
         return None, "invalid"
@@ -99,10 +114,11 @@ def public_settings() -> dict:
         endpoint = ""
     return {
         "source": source,
-        "enabled": config is not None,
+        "enabled": bool(config and (config.provider != "dashscope_realtime" or config.key)),
         "provider": config.provider if config else "",
         "endpoint": endpoint,
         "model": config.model if config else "",
+        "workspace_id": config.workspace_id if config else "",
         "timeout": config.timeout if config else 60,
         "has_key": bool(config and config.key),
     }
@@ -111,7 +127,10 @@ def public_settings() -> dict:
 def prepare(form: Settings) -> Settings:
     """Resolve a candidate without modifying the active configuration."""
     raw = form.endpoint.strip()
-    if form.provider == "siliconflow":
+    if form.provider == "dashscope_realtime":
+        raw = dashscope_endpoint(form.workspace_id)
+        form = form.model_copy(update={"model": DASHSCOPE_MODEL})
+    if form.provider in ("siliconflow", "dashscope_realtime"):
         if re.search(r"[\s\\@?#\x00-\x1f]", raw):
             raise ConfigError("请填写不含登录信息、查询参数或空格的服务地址。")
         try:
@@ -121,12 +140,13 @@ def prepare(form: Settings) -> Settings:
             host = url.host
         except (httpx.InvalidURL, ValueError):
             raise ConfigError("请检查服务地址和端口。") from None
-        if not host or host.startswith(".") or url.scheme not in {"http", "https"}:
+        schemes = {"http", "https"} if form.provider == "siliconflow" else {"ws", "wss"}
+        if not host or host.startswith(".") or url.scheme not in schemes:
             raise ConfigError("请填写完整的服务地址。")
         if url.port is not None and not 1 <= url.port <= 65535:
             raise ConfigError("请检查服务地址的端口。")
         local = host in LOCAL_HOSTS
-        if not local and url.scheme != "https":
+        if form.provider == "siliconflow" and not local and url.scheme != "https":
             raise ConfigError("外部语音服务必须使用 HTTPS。本机服务可使用 HTTP。")
         if len(raw) > 2048:
             raise ConfigError("服务地址过长。")
@@ -135,7 +155,8 @@ def prepare(form: Settings) -> Settings:
             raise ConfigError("请只填写 API Key，不要包含空格、换行或 Bearer 前缀。")
         key = SecretStr(entered)
         previous, _ = current()
-        if not entered and previous and previous.endpoint == raw and previous.key:
+        if (not entered and previous and previous.provider == form.provider
+                and previous.endpoint == raw and previous.key):
             key = previous.api_key
         elif not entered and not local:
             raise ConfigError("请为此服务地址填写 API Key。更换地址后不能沿用原密钥。")
@@ -148,6 +169,7 @@ def prepare(form: Settings) -> Settings:
         endpoint=raw,
         model=form.model,
         api_key=key,
+        workspace_id=form.workspace_id.strip(),
         timeout=form.timeout,
     )
 

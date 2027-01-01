@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
 import { ElDrawer, ElMessage } from 'element-plus'
-import { Hide, Lock, Microphone, View } from '@element-plus/icons-vue'
+import { Lock, Microphone } from '@element-plus/icons-vue'
 import { api, message } from './api'
 import { auth, isAuthed } from './auth'
 
@@ -11,7 +11,8 @@ const sources = { none: '未配置', env: '环境变量', local: '已保存配�
 interface PublicSettings {
   source: keyof typeof sources
   enabled: boolean
-  provider: '' | 'siliconflow' | 'whisper_local'
+  provider: '' | 'siliconflow' | 'whisper_local' | 'dashscope_realtime'
+  workspace_id: string
   endpoint: string
   model: string
   timeout: number
@@ -19,25 +20,27 @@ interface PublicSettings {
 }
 type Action = 'load' | 'save' | 'clear'
 const saved = ref<PublicSettings>()
-// 只支持 SiliconFlow Provider（后端 Schema 中 whisper_local 为预留项，暂不开放配置）。
-const form = reactive({ endpoint: '', model: '', api_key: '', timeout: 60 })
+const form = reactive({ provider: 'siliconflow', workspace_id: '', endpoint: '', model: '', api_key: '', timeout: 60 })
+const realtime = computed(() => form.provider === 'dashscope_realtime')
+const endpoint = computed(() => realtime.value
+  ? 'wss://' + form.workspace_id + '.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference'
+  : form.endpoint)
 const busy = ref<Action | ''>('')
 const writing = computed(() => ['save', 'clear'].includes(busy.value))
-const reveal = ref(false)
 const error = ref('')
 let request: AbortController | undefined
 
 const providerName = computed(() =>
+  saved.value?.provider === 'dashscope_realtime' ? '百炼实时' :
   saved.value?.provider === 'whisper_local' ? '本地离线转写' : 'SiliconFlow',
 )
 const keepKey = computed(() => {
   if (!saved.value?.has_key || !saved.value.endpoint) return false
-  return form.endpoint === saved.value.endpoint
+  return form.provider === saved.value.provider && endpoint.value === saved.value.endpoint
 })
 
 function forgetKey() {
   form.api_key = ''
-  reveal.value = false
 }
 function resetFeedback() {
   error.value = ''
@@ -63,20 +66,26 @@ async function run(action: Action) {
   const { signal } = controller
   busy.value = action
   resetFeedback()
-  reveal.value = false
   try {
     if (action === 'load') {
       saved.value = undefined
       const data = await api<PublicSettings>('/voice/settings', 'GET', undefined, signal)
       saved.value = data
-      const { endpoint, model, timeout } = data
-      Object.assign(form, { endpoint: endpoint || 'https://api.siliconflow.cn/v1/audio/transcriptions', model: model || 'FunAudioLLM/SenseVoiceSmall', timeout, api_key: '' })
+      const batch = data.provider === 'siliconflow'
+      Object.assign(form, {
+        provider: data.provider === 'dashscope_realtime' || !data.enabled ? 'dashscope_realtime' : 'siliconflow',
+        workspace_id: data.workspace_id || '',
+        endpoint: batch ? data.endpoint : 'https://api.siliconflow.cn/v1/audio/transcriptions',
+        model: batch ? data.model : 'FunAudioLLM/SenseVoiceSmall',
+        timeout: data.timeout, api_key: '',
+      })
     } else {
       const result = action === 'save'
         ? await api<PublicSettings>('/voice/settings', 'PUT', {
-            provider: 'siliconflow',
-            endpoint: form.endpoint,
-            model: form.model,
+            provider: form.provider,
+            workspace_id: realtime.value ? form.workspace_id : '',
+            endpoint: endpoint.value,
+            model: realtime.value ? 'qwen-audio-4-asr-streaming' : form.model,
             api_key: form.api_key || null,
             timeout: form.timeout,
           })
@@ -118,7 +127,7 @@ function submit(event: SubmitEvent) {
     </template>
     <template v-else-if="saved">
       <div class="row">
-        <h2 class="provider"><Microphone />SiliconFlow 语音转写（ASR）</h2>
+        <h2 class="provider"><Microphone />语音转写</h2>
         <span class="state" :class="{ enabled: saved.enabled }">
           {{ saved.enabled ? providerName : '未配置' }}<template v-if="saved.source !== 'none'"> · {{ sources[saved.source] }}</template>
         </span>
@@ -128,25 +137,32 @@ function submit(event: SubmitEvent) {
       <p v-if="saved.source === 'invalid'" class="err" role="alert">无法读取已保存配置，请重新填写或清除配置。</p>
       <form id="voice-settings" autocomplete="off" @submit.prevent="submit" @input="resetFeedback">
         <fieldset class="fields" :disabled="!!busy">
-          <label class="wide">服务地址（完整转写接口地址）
+          <label class="wide">识别服务
+            <select v-model="form.provider" @change="forgetKey">
+              <option value="dashscope_realtime">阿里云百炼 · 实时识别（北京）</option>
+              <option value="siliconflow">SiliconFlow · 提交后识别</option>
+            </select>
+          </label>
+          <label v-if="realtime" class="wide">业务空间 ID（Workspace ID）
+            <input v-model.trim="form.workspace_id" required maxlength="63" placeholder="ws-…"
+              spellcheck="false" @input="forgetKey" />
+            <small>Qwen-Audio-4-ASR · 自动识别中英文。录音开始即发送音频，试听或取消前已发送的部分也会转写。</small>
+          </label>
+          <label v-if="!realtime" class="wide">服务地址（完整转写接口地址）
             <input v-model.trim="form.endpoint" type="url" required maxlength="2048"
               placeholder="https://api.siliconflow.cn/v1/audio/transcriptions" spellcheck="false" @input="forgetKey" />
             <small>SiliconFlow 默认使用上方地址；外部服务必须 HTTPS，本机服务可使用 HTTP。</small>
           </label>
-          <label class="wide">模型名称
+          <label v-if="!realtime" class="wide">模型名称
             <input v-model.trim="form.model" required maxlength="200" spellcheck="false"
               placeholder="FunAudioLLM/SenseVoiceSmall" />
           </label>
           <div class="wide key-field">
             <label for="voice-key">API Key</label>
             <div class="key-input">
-              <input id="voice-key" v-model="form.api_key" :type="reveal ? 'text' : 'password'"
+              <input id="voice-key" v-model="form.api_key" type="password"
                 autocomplete="new-password" spellcheck="false" maxlength="4096"
-                :placeholder="keepKey ? '已配置，留空保留原密钥' : '粘贴 SiliconFlow API Key，本机服务可留空'" />
-              <button type="button" class="icon-button" :disabled="!form.api_key"
-                :aria-label="reveal ? '隐藏密钥' : '显示密钥'" @click="reveal = !reveal">
-                <Hide v-if="reveal" /><View v-else />
-              </button>
+                :placeholder="keepKey ? '已配置，留空保留原密钥' : realtime ? '粘贴北京地域的百炼 API Key' : '粘贴 SiliconFlow API Key，本机服务可留空'" />
             </div>
             <small v-if="saved.has_key && !keepKey" class="warning">服务地址已更改，不会沿用原密钥。外部服务请重新填写。</small>
             <small v-else class="security"><Lock />密钥保存在本机，保存后不再显示。</small>
@@ -169,7 +185,7 @@ function submit(event: SubmitEvent) {
     <template #footer>
       <p v-if="error" role="alert" class="err">{{ error }}</p>
       <template v-if="saved">
-        <small class="test-note">保存后立即生效；语音转写只发送录音文件，不发送对话历史。</small>
+        <small class="test-note">保存后下次录音生效，转写服务只接收音频，不接收对话历史。</small>
         <div class="row actions-row">
           <button class="primary" type="submit" form="voice-settings" :disabled="!!busy">
             {{ busy === 'save' ? '保存中…' : '保存并启用' }}
@@ -205,8 +221,7 @@ fieldset {
 small { font-weight: 400; }
 .key-field { display: grid; gap: 6px; }
 .key-input { position: relative; }
-.key-input input { padding-right: 44px; }
-.key-input button { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); }
+select { width: 100%; border: 1px solid var(--border); border-radius: 8px; background: white; padding: 10px; font: inherit; }
 .security svg { width: 15px; height: 15px; }
 .warning { color: #975512; }
 details { border-top: 1px solid var(--border); padding-top: 15px; }

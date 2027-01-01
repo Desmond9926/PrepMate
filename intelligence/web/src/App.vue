@@ -81,15 +81,15 @@ const modes: Mode[] = [
     name: '智能面试训练中心',
     icon: Microphone,
     title: '今天想练习什么？',
-    intro: '告诉我想练的方向和难度。你可以随时跳过或结束。面试结束后会自动调用已配置的模型生成报告，可能产生费用。',
-    placeholder: '比如：我想练习用英语介绍科研项目…',
+    intro: '选择面试方向，用文字或语音作答。科研经历面试请先上传简历。',
+    placeholder: '比如：开始专业素养面试，练习美赛中的团队协作…',
     suggestions: [
       [Reading, '科研经历', '开始科研经历面试'],
       [ChatLineRound, '英语面试', '用英语面试我'],
       [Notebook, '专业知识', '开始专业知识训练'],
-      [User, '综合素质', '开始综合素质面试'],
+      [Connection, '专业素养', '开始专业素养面试'],
     ],
-    tip: 'AI 面试会将练习内容和相关资料发送至已配置的模型，请勿提供敏感信息',
+    tip: '生成面试报告时会将作答和相关项目资料发送至已配置的模型',
   },
   {
     id: 'growth',
@@ -110,6 +110,7 @@ const welcome = computed(() => !room.value.turns.length && !room.value.pending &
 const history = ref<Conversation[]>([])
 const studio = ref<Studio>({ drafts: [], done: [], model_enabled: false })
 const voiceEnabled = ref(false)
+const realtimeVoice = ref(false)
 const micBusy = ref(false)
 const submittingVoice = ref(false)
 const voiceBusy = computed(() => micBusy.value || submittingVoice.value)
@@ -131,7 +132,7 @@ function speakQuestion(text: string) {
   window.speechSynthesis.cancel()
   const speech = new SpeechSynthesisUtterance(text)
   speech.lang = /[一-龥]/.test(text) ? 'zh-CN' : 'en-US'
-  speech.rate = 0.95
+  speech.rate = 0.78
   window.speechSynthesis.speak(speech)
 }
 function playNext(turn: Turn) {
@@ -148,11 +149,10 @@ function acceptVoice(turn: Turn) {
   scrollToLast(true)
   playNext(turn)
 }
-async function submitVoice(audio: Promise<Blob>, chat: string, question: string) {
+async function submitVoice(blob: Blob, chat: string, question: string) {
   const owner = currentUser.value?.id
   submittingVoice.value = true
   try {
-    const blob = await audio
     if (owner !== currentUser.value?.id || rooms.interview.id !== chat) return
     showPreview(blob)
     const form = new FormData()
@@ -164,8 +164,10 @@ async function submitVoice(audio: Promise<Blob>, chat: string, question: string)
   } catch (e) {
     if (owner !== currentUser.value?.id) return
     const detail = message(e)
-    if (/没听清|为空|没有识别|录音太短|EncodingError/.test(detail))
-      ElMessage.warning('没听清你的回答，请再录一次。本题已保留。')
+    if (/没听清|录音太短|没有音频信号/.test(detail))
+      ElMessage.warning('录音音量不足。请切换麦克风，再点「停止并试听」检查录音。本题已保留。')
+    else if (/语音转写|语音服务|没有识别/.test(detail))
+      ElMessage.error(detail.includes('本题已保留') ? detail : detail + ' 本题已保留。')
     else ElMessage.error('语音提交未完成，请先从最近对话确认结果。' + detail)
   } finally {
     showPreview(null)
@@ -254,10 +256,12 @@ async function refreshStudio() {
 async function refreshVoice() {
   if (!currentUser.value) return
   try {
-    const settings = await api<{ enabled: boolean }>('/voice/settings')
+    const settings = await api<{ enabled: boolean; provider: string }>('/voice/settings')
     voiceEnabled.value = settings.enabled
+    realtimeVoice.value = settings.enabled && settings.provider === 'dashscope_realtime'
   } catch {
     voiceEnabled.value = false
+    realtimeVoice.value = false
   }
 }
 async function openChat(c: Conversation) {
@@ -658,7 +662,7 @@ onUnmounted(() => {
           <Campus />
           <h1>{{ mode.title }}</h1>
           <p>{{ mode.intro }}</p>
-          <p v-if="center === 'interview' && !studio.model_enabled">未配置文本模型，仅提供本地模拟练习。请打开「模型设置」。</p>
+          <p v-if="center === 'interview' && !studio.model_enabled">可直接开始面试。配置文本模型后可生成面试报告。</p>
         </div>
         <div v-else class="stream" ref="stream" role="log" aria-label="对话内容" aria-live="polite">
           <div class="thread measure">
@@ -711,7 +715,10 @@ onUnmounted(() => {
                     class="actions"
                     v-if="i === room.turns.length - 1 && !room.pending && !room.failed"
                   >
-                    <button v-for="s in turn.reply.actions" :key="s" @click="send(s)">{{ s }}</button>
+                    <button v-if="center === 'interview' && ['material', 'review'].includes(turn.reply.context?.stage || '') && !room.file" @click="picker?.click()">
+                      <Paperclip />{{ turn.reply.context?.stage === 'review' ? '重新上传简历' : '上传简历' }}
+                    </button>
+                    <button v-for="s in turn.reply.actions" :key="s" :disabled="center === 'interview' && !!room.file" @click="send(s)">{{ s }}</button>
                     <button v-if="turn.reply.train" @click="start('interview')">
                       <Microphone />开始新的面试
                     </button>
@@ -750,25 +757,29 @@ onUnmounted(() => {
           <div v-if="center === 'interview'" class="speech-tools">
             <label><input type="checkbox" :disabled="voiceBusy" v-model="readAloud" @change="readAloud ? activeQuestion && speakQuestion(room.turns[room.turns.length-1].reply.answer) : stopReading()" /> 自动读题</label>
             <button v-if="activeQuestion && !voiceBusy" type="button" @click="speakQuestion(room.turns[room.turns.length-1].reply.answer)">重听问题</button>
-            <span>{{ voiceBusy ? '录音或分析中，请稍候' : activeQuestion ? '停止录音后直接提交，可回听' : '开始面试后可录音作答' }}</span>
+            <span>{{ voiceBusy ? '录音或分析中，请稍候' : activeQuestion ? (realtimeVoice ? '录音时将音频发送到百炼实时转写，提交后计入面试' : '试听仅在本机播放，提交后才转写') : '开始面试后可录音作答' }}</span>
           </div>
           <form class="composer" @submit.prevent="send()" @dragover.prevent @drop.prevent="selectFile($event.dataTransfer?.files)">
             <div v-if="room.file" class="file-preview">
               <img v-if="previewUrl" :src="previewUrl" alt="待发送图片预览" />
               <Document v-else />
               <div><strong>{{ room.file.name }}</strong>
-                <small>{{ Math.ceil(room.file.size / 1024) }} KB · {{ center === 'intel' ? '仅分析附件，后续提问将继续携带，移除后恢复检索' : '用于面试出题，未指定方向时默认科研面试' }}</small>
-                <small>{{ previewUrl ? '发送图片需要支持识图的模型' : '发送后正文将交给已配置的模型' }}，请先移除敏感信息。</small>
+                <small>{{ Math.ceil(room.file.size / 1024) }} KB · {{ center === 'intel' ? '仅分析附件，后续提问将继续携带，移除后恢复检索' : '请发送简历以提取科研项目经历' }}</small>
+                <small>{{ previewUrl ? '发送图片需要支持识图的模型' : center === 'intel' ? '发送后正文将交给已配置的模型' : '简历文字在本机提取' }}，请先移除敏感信息。</small>
               </div>
               <button type="button" :disabled="!!room.pending" aria-label="移除附件" @click="removeFile"><Close /></button>
             </div>
+            <VoiceInput v-if="center === 'interview' && activeQuestion?.question_id" :key="currentUser.id + ':' + room.id + ':' + activeQuestion.question_id"
+              :enabled="voiceEnabled" :realtime="realtimeVoice" :disabled="!!room.pending || loading || submittingVoice"
+              :chat="room.id" :question="activeQuestion.question_id"
+              @setup="openVoiceSettings" @busy="micBusy = $event" @submit="submitVoice" />
             <textarea
               :disabled="voiceBusy"
               ref="input"
               v-model="room.input"
               :rows="welcome ? 2 : 1"
               :placeholder="
-                room.file ? (center === 'intel' ? '想了解附件中的哪些内容？' : '例如：根据简历开始英语面试') : welcome
+                room.file ? (center === 'intel' ? '想了解附件中的哪些内容？' : '点击发送，核对简历中的项目经历') : welcome
                   ? mode.placeholder
                   : room.pending
                     ? '可以先写下一个问题…'
@@ -781,10 +792,6 @@ onUnmounted(() => {
               @keydown.enter="onEnter"
             ></textarea>
             <div class="tools">
-              <VoiceInput v-if="center === 'interview' && activeQuestion?.question_id" :key="currentUser.id + ':' + room.id + ':' + activeQuestion.question_id"
-                :enabled="voiceEnabled" :disabled="!!room.pending || loading || submittingVoice"
-                :chat="room.id" :question="activeQuestion.question_id"
-                @setup="openVoiceSettings" @busy="micBusy = $event" @submit="submitVoice" />
               <input ref="picker" type="file" hidden accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,.webp" @change="pickFile" />
               <button v-if="canAttach" class="attach-btn" type="button" aria-label="上传附件" :disabled="!!room.pending || loading"
                 title="选择、拖放或 Ctrl+V 粘贴一个附件：PNG、JPG、WebP、文字 PDF、DOCX、PPTX、UTF-8 TXT，最大 8 MB、正文 16000 字" @click="picker?.click()"><Paperclip /></button>

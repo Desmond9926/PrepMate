@@ -110,8 +110,14 @@ async def lifespan(app):
         """)
         schema.migrate(con, db_path=DB if had_data else None)
         archive.initialize(con)
-    async with llm.model_connections() as model_client, growth_dashboard.worker():
-        yield {"model_client": model_client}
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        interview_chat.restore_saved_answers(con)
+    try:
+        async with llm.model_connections() as model_client, growth_dashboard.worker():
+            yield {"model_client": model_client}
+    finally:
+        voice.close_asr_client()
 
 
 app = FastAPI(title="PrepMate · 智面", lifespan=lifespan)
@@ -868,7 +874,7 @@ async def _converse(req, user, attachment=None, recording=None):
         answer = await interview_chat.voice_reply(previous, user, file)
     elif attachment:
         name, content, image = attachment
-        if not llm.configured():
+        if (req.center == "intel" or image) and not llm.configured():
             raise HTTPException(422, "附件分析需要先配置文本模型")
         if req.center == "intel":
             digest = sha256(content.encode()).hexdigest()

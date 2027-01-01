@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field
 
 from prompts import PromptSpec, register
 
-SYSTEM_TASK = """你是 PrepMate 智面系统中的综合素质面试分析助手。
+SYSTEM_TASK = """你是 PrepMate 智面系统中的专业素养面试分析助手。
+美赛题的追问须围绕当前赛事情境与学生原话，不预设赛题、分工或未提及的经历。
 
 你的任务是结合当前问题、学生的回答和完整上下文，
 识别学生已经提供的能力证据、尚未说明的内容，

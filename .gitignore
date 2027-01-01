@@ -30,3 +30,10 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+*.sqlite*
+*.wav
+*.webm
+*.pem
+*.key
+*.zip

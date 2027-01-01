@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 import live
 import llm
+from fixed_questions import canonical_direction
 
 
 InterviewMode = Literal["标准", "压力"]
@@ -618,68 +619,21 @@ async def intelligence(req, previous, sources):
     )
 
 
-def interview(msg, previous):
-    if not previous or re.search("重新开始|换个方向|换一题", msg):
-        kind = (
-            "英语"
-            if re.search("英语|英文", msg)
-            else ("专业" if re.search("专业|知识", msg) else "科研")
-        )
-        prompt = {
-            "英语": "Please introduce one project and explain your personal contribution.",
-            "专业": "请选一个你熟悉的专业概念，用自己的话解释它，并举出一个适用场景。",
-            "科研": "请介绍一个你参与过的项目。你亲自做了什么，又是如何验证结果的？",
-        }[kind]
-        return reply(
-            prompt,
-            {"round": 1, "kind": kind, "question": prompt},
-            heading=kind + "训练 · 第 1 问",
-        )
-    kind = previous.get("kind", "科研")
-    number = previous.get("round", 1)
-    if re.search("结束面试|结束训练|先到这里", msg):
-        return reply(
-            "已结束本场练习。你可以到个人能力成长中心回看自己的回答。",
-            {},
-            finished=True,
-        )
-    if number >= 2:
-        return reply(
-            "本轮的两次作答已记录。去个人能力成长中心回顾原话，或告诉我下一轮想练什么。",
-            {},
-            finished=True,
-            answered=True,
-        )
-    sentence = re.split("[。！？\n]", msg)[0][:56]
-    if kind == "英语":
-        question = f"You mentioned “{sentence}”. What evidence supports that claim?"
-    elif kind == "专业":
-        question = f"你提到“{sentence}”。如果改变一个关键前提，它还成立吗？请说明原因。"
-    elif re.search("改进|提升|提高|降低|对比|%", msg):
-        question = "你提到了结果变化。你会如何设置对照实验，确认变化来自你的改动？"
-    else:
-        question = f"你说“{sentence}”。哪一步决策是你独立作出的？当时依据了什么？"
-    return reply(
-        question,
-        {"round": 2, "kind": kind, "question": question},
-        heading=kind + "训练 · 追问",
-        answered=True,
-    )
-
-
 def growth(msg, records):
     if not records:
         return reply(
             "这里还没有你的作答记录。先去智能面试训练中心答一题，回来后我可以调出你的原话，帮你安排下一次练习。",
             train=True,
         )
-    kind = next((k for k in ["英语", "专业", "科研", "综合"] if k in msg), "")
-    subset = [r for r in records if not kind or r["kind"] == kind]
+    kind = next((k for k in ["英语", "专业", "科研"] if k in msg), "")
+    if re.search("综合|素养|美赛|素质|建模|MCM", msg, re.I):
+        kind = "专业素养"
+    subset = [r for r in records if not kind or canonical_direction(r["kind"]) == kind]
     if not subset:
         return reply("还没有这个方向的作答记录。可以先进行一次对应训练。", train=True)
-    recent = subset[0]
+    recent = {**subset[0], "kind": canonical_direction(subset[0]["kind"])}
     advice = {
-        "综合": "按情境、任务、行动和结果重述经历，重点说明自己的具体行动。",
+        "专业素养": "用美赛中的一个具体情境说明你的个人行动、团队结果和反思。",
         "科研": "用 10 分钟补写一条个人决策、一个对照条件和一条结果证据，再独立重答。",
         "英语": "用 5 分钟重新组织你的主张与证据，再脱稿复述一次。",
         "专业": "用 10 分钟写一个适用实例和一个反例，再解释两者的关键差别。",

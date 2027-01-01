@@ -332,7 +332,7 @@ async def _build_report(public_id: str, user: dict) -> dict:
         con.commit()
         if not project:
             report = {
-                **scoring, "session_id": public_id, "module": session["module"],
+                **scoring, "session_id": public_id, "module": sessions.direction(session),
                 "mode": session["mode"], "status": "ready", "created_at": now(),
                 "history": {"next_step": scoring["next_step"]}, "weaknesses": [],
                 "prompt_versions": {"P05": scoring["prompt_version"]},
@@ -422,7 +422,7 @@ async def generate_report(public_id: str, user: dict) -> dict:
         con.execute("BEGIN IMMEDIATE")
         row = sessions.get_session(con, public_id, user)
         if row["report_json"]:
-            return json.loads(row["report_json"])
+            return {**json.loads(row["report_json"]), "module": sessions.direction(row)}
         if row["status"] != "completed" or row["report_status"] == "running":
             raise Conflict("面试尚未结束或报告正在生成")
         con.execute("UPDATE sessions SET report_status='running' WHERE id=?", (row["id"],))
@@ -446,6 +446,7 @@ def get_report(public_id: str, user: dict = Depends(get_current_user)):
         if not session["report_json"]:
             raise NotFound("报告尚未生成，请先完成面试并生成报告")
         report = json.loads(session["report_json"])
+        report["module"] = sessions.direction(session)
         report["status"] = session["report_status"] or report.get("status", "ready")
     return report
 

@@ -570,6 +570,12 @@ def m013_legacy_per_user(con):
     con.execute("CREATE INDEX IF NOT EXISTS intel_items_by_user ON intel_items(user_id)")
 
 
+@migration("M014", "记录面试题库方向，专业素养与综合素质共用评分量表")
+def m014_question_bank(con):
+    if not _has_column(con, "sessions", "question_bank"):
+        con.execute("ALTER TABLE sessions ADD COLUMN question_bank TEXT")
+
+
 def backup_database(db_path):
     """把现有数据库复制为带时间戳的 .bak 文件，返回备份路径。"""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

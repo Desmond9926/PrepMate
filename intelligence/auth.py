@@ -125,11 +125,8 @@ def _authenticated_user(authorization: str = Header(default="")) -> dict:
 
 async def get_current_user(user: dict = Depends(_authenticated_user)):
     # Bind before FastAPI dispatches sync endpoints to its worker threads.
-    token = account_settings.owner.set(None if user["role"] == "admin" else user["id"])
-    try:
+    with account_settings.use_account(user):
         yield user
-    finally:
-        account_settings.owner.reset(token)
 
 
 def require_owner(owner_id: str, user: dict) -> None:

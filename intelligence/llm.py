@@ -162,12 +162,13 @@ class _RejectCookies(DefaultCookiePolicy):
         return False
 
 
-_deepseek_client: ContextVar[httpx.AsyncClient | None] = ContextVar("deepseek_client", default=None)
+_model_client: ContextVar[httpx.AsyncClient | None] = ContextVar("model_client", default=None)
 
 
 @asynccontextmanager
 async def model_connections():
-    # Only pool the official endpoint. Account credentials remain request headers.
+    # Keep one connection pool for the process lifetime. Cookies are rejected, and
+    # credentials remain request headers on each request.
     async with httpx.AsyncClient(
         cookies=CookieJar(policy=_RejectCookies()),
         limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60),
@@ -178,11 +179,11 @@ async def model_connections():
 
 @contextmanager
 def use_model_connections(client):
-    token = _deepseek_client.set(client)
+    token = _model_client.set(client)
     try:
         yield
     finally:
-        _deepseek_client.reset(token)
+        _model_client.reset(token)
 
 
 async def json_async(
@@ -210,11 +211,16 @@ async def json_async(
     try:
         # Per-read timeouts are reset by upstream keepalive packets.
         async with asyncio.timeout(limit):
-            endpoint = httpx.URL(config.endpoint)
-            client = _deepseek_client.get() if endpoint.scheme == "https" and endpoint.host == "api.deepseek.com" else None
+            # The lifespan normally provides a shared client. Reuse it for every
+            # OpenAI compatible endpoint; this removes a TCP/TLS setup per request.
+            client = _model_client.get()
             if client is not None:
                 return await request(client)
-            async with httpx.AsyncClient() as temporary:
+            # Keep direct library use and tests working outside the app lifespan.
+            async with httpx.AsyncClient(
+                cookies=CookieJar(policy=_RejectCookies()),
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60),
+            ) as temporary:
                 return await request(temporary)
     except TimeoutError:
         raise ModelError("model request timed out") from httpx.ReadTimeout("total deadline exceeded")

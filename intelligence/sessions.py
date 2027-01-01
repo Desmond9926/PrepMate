@@ -18,12 +18,13 @@ from pydantic import BaseModel, Field
 
 import app_config
 import db
+from fixed_questions import BANKS, canonical_direction, resume_project
 from auth import get_current_user, owned_or_none, require_owner
 from errors import Conflict, InvalidInput, NotFound
 
 router = APIRouter(prefix="/v1/sessions", tags=["sessions"])
 
-MODULES = ("专业知识", "科研项目", "英语面试", "综合素质")
+MODULES = tuple(BANKS)
 MODES = ("标准", "深度", "压力", "专项", "复测")
 QUESTION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CHAIN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -92,6 +93,15 @@ def get_session(con, public_id, user):
     return owned_or_none(
         con, "SELECT * FROM sessions WHERE public_id=?", (public_id,), user, "user_id"
     )
+
+
+def direction(row):
+    return canonical_direction(row["question_bank"] or row["module"])
+
+
+def public_session(row):
+    name = direction(row)
+    return {**dict(row), "module": name, "question_bank": name}
 
 
 def turn_dict(row):
@@ -210,25 +220,48 @@ def _stored_identity(row) -> str:
     )
 
 
+def research_sources(con, project_id, user_id):
+    rows = con.execute(
+        "SELECT id, blocks FROM project_materials WHERE project_id=? AND user_id=? "
+        "AND kind='resume' AND document_id NOT LIKE 'prepmate-demo-v1:%' ORDER BY id DESC LIMIT 1",
+        (project_id, user_id),
+    ).fetchone()
+    if not rows:
+        raise Conflict("请先上传包含项目经历的简历")
+    blocks = json.loads(rows["blocks"])
+    text = "\n".join(block["text"] for block in blocks)
+    excerpt = resume_project(text)
+    if not excerpt:
+        raise Conflict("未找到匹配的项目经历，请补充简历后重试")
+    return [f"{rows['id']}:{i}" for i in range(len(blocks))], excerpt
+
+
 @router.post("", status_code=201)
 def create_session(form: SessionCreate, user: dict = Depends(get_current_user)):
-    if form.module not in MODULES:
-        raise InvalidInput("module 只能是专业知识、科研项目、英语面试或综合素质")
+    module = canonical_direction(form.module)
+    if module not in MODULES:
+        raise InvalidInput("面试方向可选：" + "、".join(MODULES))
+    if form.expected_questions and form.expected_questions > len(BANKS[module]):
+        raise InvalidInput("每个方向最多有 3 道主问题")
+    scoring_module = "综合素质" if module == "专业素养" else module
     if form.mode not in MODES:
         raise InvalidInput("mode 只能是标准、深度、压力、专项或复测")
     project_row_id = None
     with db.connect() as con:
-        if form.module == "科研项目":
+        if module == "科研项目":
             if not form.project_id:
-                raise InvalidInput("科研项目面试需要指定项目")
+                raise InvalidInput("请先上传简历并确认项目经历")
             project = owned_or_none(
                 con,
-                "SELECT id, user_id FROM projects WHERE public_id=?",
+                "SELECT id, user_id, status FROM projects WHERE public_id=?",
                 (form.project_id,),
                 user,
                 "user_id",
             )
+            if project["status"] != "confirmed":
+                raise Conflict("请先确认简历中的项目经历")
             project_row_id = project["id"]
+            research_sources(con, project_row_id, user["id"])
         ts = now()
         for _ in range(5):
             public_id = allocate_public_id()
@@ -238,12 +271,12 @@ def create_session(form: SessionCreate, user: dict = Depends(get_current_user)):
                 break
         con.execute(
             "INSERT INTO sessions(public_id, user_id, module, mode, project_id, rubric_version, "
-            "status, expected_questions, duration_minutes, started_at, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "status, expected_questions, duration_minutes, started_at, created_at, question_bank) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 public_id,
                 user["id"],
-                form.module,
+                scoring_module,
                 form.mode,
                 project_row_id,
                 "v1",
@@ -252,9 +285,10 @@ def create_session(form: SessionCreate, user: dict = Depends(get_current_user)):
                 form.duration_minutes,
                 ts,
                 ts,
+                module,
             ),
         )
-        return dict(get_session(con, public_id, user))
+        return public_session(get_session(con, public_id, user))
 
 
 @router.get("")
@@ -264,13 +298,13 @@ def list_sessions(user: dict = Depends(get_current_user)):
             "SELECT * FROM sessions WHERE user_id=? ORDER BY created_at DESC LIMIT 100",
             (user["id"],),
         ).fetchall()
-    return [dict(r) for r in rows]
+    return [public_session(r) for r in rows]
 
 
 @router.get("/{public_id}")
 def session_detail(public_id: str, user: dict = Depends(get_current_user)):
     with db.connect() as con:
-        return dict(get_session(con, public_id, user))
+        return public_session(get_session(con, public_id, user))
 
 
 @router.get("/{public_id}/turns")

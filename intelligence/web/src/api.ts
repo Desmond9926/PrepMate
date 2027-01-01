@@ -97,14 +97,19 @@ export async function api<T>(path: string, method = 'GET', payload?: object, sig
     headers,
     body: form ? payload : payload ? JSON.stringify(payload) : undefined,
   })
-  const data = await response.json()
-  if (!response.ok) {
-    // 带 Token 的请求被 401：登录态已失效，交给全局钩子清理（登录接口自身的 401 除外，那是密码错误）。
-    if (response.status === 401 && token && !path.startsWith('/auth/login')) {
-      unauthorizedHandler?.()
-    }
-    throw Error(detailText(data))
+  if (response.status === 401 && token && !path.startsWith('/auth/login')) {
+    unauthorizedHandler?.()
   }
+  // 代理或服务器异常时可能返回纯文本或 HTML，不能将正文或解析错误显示给用户。
+  let data
+  try {
+    data = await response.json()
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    if (response.status >= 500) throw Error('服务器处理失败（HTTP ' + response.status + '），请稍后重试。')
+    throw Error('服务返回了无法读取的响应（HTTP ' + response.status + '）。')
+  }
+  if (!response.ok) throw Error(detailText(data))
   return data
 }
 export const message = (reason: unknown) =>

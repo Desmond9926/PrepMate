@@ -7,11 +7,14 @@ from contextlib import asynccontextmanager, suppress
 
 from fastapi import APIRouter, Depends
 
+import account_settings
 import db
 import growth
 import interview_chat
 import llm
 import rubrics
+import sessions
+from fixed_questions import canonical_direction
 from auth import get_current_user
 from errors import Conflict, NotFound
 
@@ -30,27 +33,31 @@ def recover():
 
 async def process_one():
     with db.connect() as con:
-        row = con.execute("""SELECT id, public_id, user_id FROM sessions
-            WHERE status='completed' AND report_status='queued' AND report_json IS NULL
-            ORDER BY completed_at, id LIMIT 1""").fetchone()
-        if not row:
-            return False
-        answered = con.execute(
-            "SELECT 1 FROM session_turns WHERE session_id=? AND answer_status='answered' AND trim(answer)<>'' LIMIT 1",
-            (row["id"],),
-        ).fetchone()
-        if not answered or not llm.configured():
-            con.execute(
-                "UPDATE sessions SET report_status=? WHERE id=? AND report_status='queued'",
-                ("unconfigured" if answered else "insufficient", row["id"]),
-            )
+        row = con.execute("""
+            SELECT s.id, s.public_id, s.user_id, u.role,
+                   EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id=s.id
+                           AND t.answer_status='answered' AND trim(t.answer)<>'') AS answered
+            FROM sessions s JOIN users u ON u.id=s.user_id
+            WHERE s.status='completed' AND s.report_status='queued' AND s.report_json IS NULL
+            ORDER BY s.completed_at, s.id LIMIT 1
+        """).fetchone()
+    if not row:
+        return False
+
+    # 队列在服务启动时创建，不会继承提交报告请求时的账号上下文。
+    user = {"id": row["user_id"], "role": row["role"]}
+    with account_settings.use_account(user):
+        if not row["answered"] or not llm.configured():
+            with db.connect() as con:
+                con.execute(
+                    "UPDATE sessions SET report_status=? WHERE id=? AND report_status='queued'",
+                    ("unconfigured" if row["answered"] else "insufficient", row["id"]),
+                )
             return True
-    try:
-        await growth.generate_report(
-            row["public_id"], {"id": row["user_id"], "role": "user"}
-        )
-    except Exception as exc:
-        log.warning("面试报告未完成：%s", type(exc).__name__)
+        try:
+            await growth.generate_report(row["public_id"], user)
+        except Exception as exc:
+            log.warning("面试报告未完成：%s", type(exc).__name__)
     return True
 
 
@@ -80,7 +87,7 @@ async def worker():
             await task
 
 
-SUMMARY = """SELECT s.id,s.public_id,s.module,s.mode,s.completed_at,s.report_status,
+SUMMARY = """SELECT s.id,s.public_id,s.module,s.question_bank,s.mode,s.completed_at,s.report_status,
     s.rubric_version,p.name AS project,s.report_json,
     count(t.id) AS total,count(t.parent_id) AS followups,
     sum(CASE WHEN t.answer_status='answered' AND trim(t.answer)<>'' THEN 1 ELSE 0 END) AS answered,
@@ -94,6 +101,8 @@ def _summary(row):
     report = json.loads(data.pop("report_json") or "{}")
     data.pop("id")
     data.pop("audio")
+    data["module"] = sessions.direction(row)
+    data.pop("question_bank")
     data["score"] = report.get("score")
     data["coverage"] = report.get("coverage")
     data["report_status"] = (
@@ -127,7 +136,8 @@ def overview(user: dict = Depends(get_current_user)):
         return {
             "sessions": [_summary(r) for r in rows],
             "configured": llm.configured(),
-            "rubrics": rubrics.RUBRICS,
+            "rubrics": {canonical_direction(k): v for k, v in rubrics.RUBRICS.items()
+                        if canonical_direction(k) in sessions.MODULES},
         }
 
 

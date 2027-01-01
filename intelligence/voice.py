@@ -2,7 +2,7 @@
 
 范围约束（用户确认）：
 - 仅音频存储、上传、ASR、转写确认；TTS 与四模块语音联动在后续批次；
-- 不实现 WebSocket/WebRTC；不用模拟转写冒充真实结果；
+- 使用 WebSocket 接入百炼实时语音转写；
 - ASR Provider 抽象：siliconflow（OpenAI 兼容，默认）+ whisper_local（faster-whisper 预留）；
 - 配置完全独立于文本模型（voice_config）；API Key 只进本机 DPAPI 加密配置或环境变量，
   绝不进入 Git、SQLite、日志或 HTTP 响应；
@@ -10,9 +10,14 @@
 - 全部接口 JWT + user_id 归属校验，跨用户访问一律 404。
 """
 
+import asyncio
+from contextlib import suppress
+from hashlib import sha256
 import json
 import os
+import threading
 import uuid
+import wave
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -21,7 +26,7 @@ from typing import Literal
 import edge_tts
 import httpx
 import mutagen
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -30,7 +35,9 @@ import app_config
 import db
 import sessions
 import voice_config
-from auth import get_current_user, owned_or_none
+import account_settings
+from auth import _authenticated_user, get_current_user, owned_or_none
+from dashscope_asr import AsrError, DashScopeAsr, recognize
 from errors import Conflict, InvalidInput, NotFound
 
 router = APIRouter(prefix="/v1", tags=["voice"])
@@ -56,8 +63,35 @@ def allocate_public_id():
     return "A" + uuid.uuid4().hex[:10]
 
 
-class AsrError(RuntimeError):
-    """转写失败，消息面向用户：不含端点、密钥或请求头。"""
+_asr_client_lock = threading.Lock()
+_asr_client: httpx.Client | None = None
+_asr_client_endpoint: str | None = None
+
+
+def _asr_http_client(endpoint: str) -> httpx.Client:
+    global _asr_client, _asr_client_endpoint
+    with _asr_client_lock:
+        if _asr_client is None or _asr_client_endpoint != endpoint:
+            if _asr_client is not None:
+                _asr_client.close()
+            _asr_client = httpx.Client(
+                limits=httpx.Limits(
+                    max_connections=8,
+                    max_keepalive_connections=4,
+                    keepalive_expiry=60,
+                ),
+            )
+            _asr_client_endpoint = endpoint
+        return _asr_client
+
+
+def close_asr_client() -> None:
+    global _asr_client, _asr_client_endpoint
+    with _asr_client_lock:
+        if _asr_client is not None:
+            _asr_client.close()
+            _asr_client = None
+            _asr_client_endpoint = None
 
 
 # ---------------------------------------------------------------- ASR Provider
@@ -69,16 +103,19 @@ class SiliconFlowAsr:
     def __init__(self, config: voice_config.Settings):
         self.config = config
 
-    def transcribe(self, name: str, data: bytes) -> dict:
+    def transcribe(self, name: str, data: bytes, language: str | None = None) -> dict:
         headers = {}
         if self.config.key:
             headers["authorization"] = "Bearer " + self.config.key
         try:
-            response = httpx.post(
+            response = _asr_http_client(self.config.endpoint).post(
                 self.config.endpoint,
                 headers=headers,
                 files={"file": (name, data, ALLOWED_AUDIO.get(Path(name).suffix.lower(), "application/octet-stream"))},
-                data={"model": self.config.model},
+                data={
+                    "model": self.config.model,
+                    **({"language": language} if language else {}),
+                },
                 timeout=self.config.timeout,
             )
             response.raise_for_status()
@@ -134,6 +171,8 @@ def asr_provider():
         raise AsrError("语音转写服务未配置，请先在语音设置中填写 ASR 服务。")
     if config.provider == "whisper_local":
         return WhisperLocalAsr(config)
+    if config.provider == "dashscope_realtime":
+        return DashScopeAsr(config)
     return SiliconFlowAsr(config)
 
 
@@ -222,7 +261,17 @@ STORE = AudioStore(
 
 
 def probe_duration(data: bytes) -> float | None:
-    """用 mutagen 读取音频时长；无法识别时返回 None（调用方明确拒绝）。"""
+    # WAV is the browser's recording format. Reading its header directly avoids
+    # the generic mutagen parser on every voice submission.
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        try:
+            with wave.open(BytesIO(data), "rb") as wav:
+                rate = wav.getframerate()
+                frames = wav.getnframes()
+            if rate > 0:
+                return round(frames / rate, 2)
+        except (wave.Error, EOFError, ValueError):
+            return None
     try:
         audio = mutagen.File(BytesIO(data))
         if audio is None or audio.info is None:
@@ -273,6 +322,79 @@ async def _read_audio(file: UploadFile):
     return ext, data, duration
 
 
+
+_finished_audio = {}
+
+
+@router.websocket("/voice/stream")
+async def realtime_voice_stream(websocket: WebSocket):
+    await websocket.accept()
+    try:
+        request = await asyncio.wait_for(websocket.receive_json(), 6)
+        user = _authenticated_user("Bearer " + request["token"])
+        with account_settings.use_account(user):
+            config, _ = voice_config.current()
+        if not config or config.provider != "dashscope_realtime":
+            raise AsrError("请先启用百炼实时识别。")
+        with db.connect() as con:
+            row = con.execute(
+                "SELECT t.reply FROM turns t JOIN chats c ON c.id=t.chat_id "
+                "WHERE c.id=? AND c.user_id=? AND c.center='interview' "
+                "ORDER BY t.id DESC LIMIT 1", (request["chat_id"], user["id"]),
+            ).fetchone()
+            if not row:
+                raise NotFound("面试不存在")
+            ctx = json.loads(row["reply"])["context"]
+            if ctx.get("stage") != "answer" or ctx.get("question_id") != request["question_id"]:
+                raise Conflict("题目已更新")
+            session = sessions.get_session(con, ctx["session_id"], user)
+            if session["user_id"] != user["id"]:
+                raise NotFound("面试不存在")
+
+        digest = sha256()
+
+        async def audio():
+            size = 0
+            while True:
+                message = await asyncio.wait_for(websocket.receive(), 15)
+                if message["type"] == "websocket.disconnect":
+                    raise WebSocketDisconnect()
+                chunk = message.get("bytes")
+                if chunk is None:
+                    if size and json.loads(message["text"]).get("type") == "finish":
+                        return
+                    raise AsrError("录音数据不完整。")
+                size += len(chunk)
+                if not chunk or len(chunk) % 2 or size > MAX_AUDIO_SECONDS * 32000:
+                    raise AsrError("录音格式或时长不符合要求。")
+                digest.update(chunk)
+                yield chunk
+
+        async def preview(text):
+            await websocket.send_json({"type": "partial", "text": text})
+
+        text = await asyncio.wait_for(
+            recognize(config, audio(), preview), MAX_AUDIO_SECONDS + 25
+        )
+        key = (user["id"], ctx["session_id"], ctx["question_id"], digest.digest())
+        if len(_finished_audio) >= 128:
+            _finished_audio.pop(next(iter(_finished_audio)))
+        _finished_audio[key] = text
+        asyncio.get_running_loop().call_later(600, _finished_audio.pop, key, None)
+        await websocket.send_json({"type": "final", "text": text})
+    except WebSocketDisconnect:
+        return
+    except Exception as error:
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await websocket.send_json({
+                "type": "error",
+                "message": str(error) if isinstance(error, AsrError) else "实时识别连接失败。",
+            })
+    finally:
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await websocket.close()
+
+
 @router.post("/voice/transcribe")
 async def transcribe_draft(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     """Transcribe a draft before there is a session question. Do not persist the recording."""
@@ -299,7 +421,7 @@ async def upload_answer_audio(
     return await store_answer(session_id, question_id, file, user, await _read_audio(file))
 
 
-async def store_answer(session_id, question_id, file, user, recording):
+async def store_answer(session_id, question_id, file, user, recording, language=None):
     ext, data, duration = recording
     with db.connect() as con:
         session = sessions.get_session(con, session_id, user)
@@ -339,9 +461,21 @@ async def store_answer(session_id, question_id, file, user, recording):
             ),
         )
         con.commit()  # 远程转写期间释放 SQLite 写锁
-        provider = asr_provider()
+        transcript = None
+        if config.provider == "dashscope_realtime" and ext == ".wav":
+            # The recorder writes a standard 44-byte WAV header before the streamed PCM.
+            key = (user["id"], session_id, question_id, sha256(memoryview(data)[44:]).digest())
+            transcript = _finished_audio.pop(key, None)
+        provider = asr_provider() if transcript is None else None
         try:
-            result = await run_in_threadpool(provider.transcribe, file.filename or "", data)
+            if transcript is not None:
+                result = {"text": transcript, "duration": duration}
+            elif language and isinstance(provider, SiliconFlowAsr):
+                result = await run_in_threadpool(
+                    provider.transcribe, file.filename or "", data, language
+                )
+            else:
+                result = await run_in_threadpool(provider.transcribe, file.filename or "", data)
         except AsrError as err:
             con.execute(
                 "UPDATE audio_records SET status='failed', error=?, updated_at=? WHERE public_id=?",
@@ -513,7 +647,7 @@ async def retranscribe_audio(public_id: str, user: dict = Depends(get_current_us
         provider = asr_provider()
         try:
             audio = STORE.path(record["storage_key"]).read_bytes()
-            result = provider.transcribe(record["filename"], audio)
+            result = await run_in_threadpool(provider.transcribe, record["filename"], audio)
             text = (result.get("text") or "").strip()
             if not text:
                 raise AsrError("语音转写结果为空，请确认录音内容后重试。")

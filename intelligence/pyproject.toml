@@ -8,6 +8,7 @@ dependencies = [
     "uvicorn>=0.35,<1",
     "python-multipart>=0.0.20,<1",
     "httpx>=0.28,<1",
+    "websockets>=15,<16",
     "pypdf>=6.1,<8",
     "python-docx>=1.2,<2",
     "pillow>=10,<14",

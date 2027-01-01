@@ -1,15 +1,3 @@
-"""科研项目面试核心闭环：P01 档案 → P02 追问点 → P03 首问 → P04 动态追问。
-
-编排规则（严格按设计文档）：
-- P01 在项目材料上传后调用，档案先交学生核对（项目确认后才可进入 P02）；
-- P02 输出追问点，模型临时 ID 由后端替换为持久 public_id；
-- P03 选择未考查的高优先级考点生成主问；模型返回的 point_id 不可信时回落到后端选定考点；
-- P04 依据完整追问链决定 followup / switch / end；后端强制追问上限与跳过约束
-  （达到上限或学生跳过时禁止继续追问同一考点，自动切换或结束）；
-- 状态更新、ID 分配、落库全部由后端完成（模型不直接写库）；
-- 学生端只返回问题本身，不返回 intent/criteria（设计文档：前端仅显示下一问）。
-"""
-
 import asyncio
 from collections import OrderedDict
 from hashlib import sha256
@@ -24,7 +12,9 @@ from pydantic import BaseModel, Field
 
 import app_config
 import db
+from fixed_questions import BANKS, next_item, research_item
 import llm
+import pressure
 import prompts
 import sessions
 from auth import get_current_user
@@ -41,7 +31,7 @@ def now():
 async def _call_prompt(key, variables) -> prompts.Outcome:
     started = time.perf_counter()
     try:
-        async with asyncio.timeout(25 if key == "P11" else 45):
+        async with asyncio.timeout(45):
             return await prompts.call(key, variables)
     except TimeoutError:
         raise ExternalServiceError("模型生成超时，请重试。若反复超时，请在模型设置中测试连接") from None
@@ -99,7 +89,7 @@ async def _rehearsal_prompt(key, variables, user, identifiers):
 
 
 def _project_sources(con, project_id) -> list[dict]:
-    """项目材料的最新版本片段，供 P01/P02/P03/P04 作为依据（source_id 可溯源）。"""
+    """项目材料的最新版本片段，供 P01/P02/P04 作为依据（source_id 可溯源）。"""
     rows = con.execute(
         "SELECT m.* FROM project_materials m "
         "JOIN (SELECT document_id, max(version) AS mv FROM project_materials "
@@ -125,73 +115,75 @@ def _project_sources(con, project_id) -> list[dict]:
     return sources
 
 
-def _point_payload(point_row) -> dict:
-    return {
-        "point_id": point_row["public_id"],
-        "dimension": point_row["dimension"],
-        "type": point_row["type"],
-        "claim": point_row["claim"],
-        "source_ids": json.loads(point_row["source_ids"]) if point_row["source_ids"] else [],
-        "reason": point_row["reason"],
-        "intent": point_row["intent"],
-        "priority": point_row["priority"],
-        "uncertainty": point_row["uncertainty"],
-    }
-
-
 def _valid_source_ids(sources, requested) -> list[str]:
     known = {s["source_id"] for s in sources}
     return [sid for sid in (requested or []) if sid in known]
 
 
-async def _first_question(con, session, project, user, sources, turns):
-    """P03：生成主问（首问或切换考点后的新主问）。"""
-    profile = json.loads(project["profile"]) if project["profile"] else None
-    if not profile:
-        raise Conflict("请先建立项目档案")
-    points = con.execute(
-        "SELECT * FROM points WHERE project_id=? ORDER BY priority IS NULL, priority DESC, id",
-        (project["id"],),
-    ).fetchall()
-    used_point_ids = {t["point_id"] for t in turns if t["parent_id"] is None}
-    unused = [p for p in points if p["public_id"] not in used_point_ids]
-    if not unused:
-        raise Conflict("请先分析项目追问点（或所有考点均已考查）")
-    asked = [t["question"] for t in turns if t["parent_id"] is None]
-    variables = {
-        "project": profile,
-        "points": [_point_payload(p) for p in unused],
-        "references": [],
-        "mentor_sources": [],
-        "asked": asked,
-        "mode": session["mode"],
-    }
-    if turns:
-        outcome = await _call_prompt("P03", variables)
-    else:
-        ids = [source["source_id"] for source in sources] + [p["public_id"] for p in unused]
-        outcome = await _rehearsal_prompt("P03", variables, user, ids)
-    data = outcome.data
-    known_ids = {p["public_id"] for p in points}
-    chosen_point_id = data.point_id if data.point_id in known_ids - used_point_ids else unused[0]["public_id"]
+def chain_payload(turns, reference=""):
+    chain = [
+        {
+            "question_id": t["question_id"],
+            "question": t["question"],
+            "answer": t["answer"],
+            "answer_status": t["answer_status"],
+            "hint_used": bool(t["hint_used"]),
+        }
+        for t in turns
+    ]
+    if reference and chain:
+        chain[0]["reference_material"] = reference
+    return chain
+
+
+def _next_main(con, session, user, turns):
+    direction = sessions.direction(session)
+    used = {t["point_id"] for t in turns if t["parent_id"] is None}
+    item = next_item(direction, used)
+    if item is None:
+        return {"action": "end", "reason": "本场面试已完成", "module": direction}
+    source_ids = []
+    if session["module"] == "科研项目":
+        project = con.execute(
+            "SELECT status FROM projects WHERE id=? AND user_id=?",
+            (session["project_id"], user["id"]),
+        ).fetchone()
+        if not project or project["status"] != "confirmed":
+            raise Conflict("请先核对项目档案并确认项目")
+        source_ids, excerpt = sessions.research_sources(con, session["project_id"], user["id"])
+        item = research_item(item, excerpt)
     question_id = sessions.next_question_id(con, session["id"])
-    chain_id = sessions.next_chain_id(con, session["id"])
-    form = sessions.TurnPut(
-        chain_id=chain_id,
-        parent_id=None,
-        point_id=chosen_point_id,
-        dimension=data.dimension,
-        difficulty=data.difficulty,
-        question=data.question,
-        intent=data.intent,
-        criteria=data.criteria,
-        alternatives=data.alternatives,
-        source_ids=_valid_source_ids(sources, data.source_ids),
-        answer_status="pending",
-        prompt_version=outcome.version,
+    turn = sessions.TurnPut(
+        chain_id=sessions.next_chain_id(con, session["id"]),
+        point_id=item.point_id,
+        dimension=item.dimension,
+        difficulty=item.difficulty,
+        question=item.question,
+        intent=item.dimension,
+        criteria=list(item.criteria),
+        source_ids=source_ids,
+        support_zh=item.support_zh,
+        question_type=item.question_type,
+        prompt_version="fixed-v1",
     )
-    row = sessions.put_turn(con, session, user, question_id, form)
-    return row, outcome.version
+    sessions.put_turn(con, session, user, question_id, turn)
+    result = {
+        "action": "switch" if turns else "first_question",
+        "question_id": question_id,
+        "chain_id": turn.chain_id,
+        "question": turn.question,
+        "difficulty": turn.difficulty,
+        "module": direction,
+        "mode": session["mode"],
+        "prompt_version": turn.prompt_version,
+    }
+    if item.support_zh:
+        result["support_zh"] = item.support_zh
+    if item.question_type:
+        result["question_type"] = item.question_type
+    if direction == "专业知识":
+        result["estimated_time"] = 90
+    return result
 
 
 class NextForm(BaseModel):
@@ -302,11 +294,70 @@ async def build_points(public_id: str, user: dict = Depends(get_current_user)):
     return {"points": created, "prompt_version": outcome.version}
 
 
+async def _research_next(con, session, user, turns, form):
+    """P04 基于已保存的回答和本题对应的项目材料生成追问。"""
+    last = turns[-1]
+    chain = [t for t in turns if t["chain_id"] == last["chain_id"]]
+    main = chain[0]
+    limit = app_config.followup_limit("科研项目", session["mode"])
+    used = last["followup_depth"]
+    if session["project_id"] is None:
+        raise Conflict("本场面试关联的项目已不存在")
+    linked = set(json.loads(main["source_ids"] or "[]"))
+    sources = [
+        source for source in _project_sources(con, session["project_id"])
+        if source["source_id"] in linked
+    ]
+    event = (
+        pressure.roll_pressure_event(con, session, last["chain_id"])
+        if session["mode"] == "压力" else None
+    )
+    criteria = json.loads(main["criteria"] or "[]")
+    outcome = await _call_prompt("P04", {
+        "point": {"point_id": main["point_id"], "dimension": main["dimension"],
+                  "criteria": criteria},
+        "chain": chain_payload(chain),
+        "sources": sources,
+        "used": used,
+        "max_followups": limit,
+        "seconds_left": sessions.seconds_left(session),
+        "mode": session["mode"],
+        "skip": form.skip,
+        "pressure_event": event,
+    })
+    data = outcome.data
+    con.defer(
+        "UPDATE session_turns SET analysis=? WHERE id=?",
+        (data.model_dump_json(), last["id"]),
+    )
+    if data.action != "followup" or used >= limit:
+        return {"action": "switch"}
+    question = (data.next_question or "").strip()
+    if not question or len(question) > 4000:
+        raise ExternalServiceError("模型未返回有效的科研追问")
+    question_id = sessions.next_question_id(con, session["id"])
+    turn = sessions.TurnPut(
+        chain_id=main["chain_id"], parent_id=last["question_id"],
+        point_id=main["point_id"], dimension=main["dimension"],
+        difficulty=main["difficulty"], question=question,
+        intent=data.reason[:500], criteria=criteria,
+        source_ids=_valid_source_ids(sources, data.evidence_ids),
+        challenge_reason=event, prompt_version=outcome.version,
+    )
+    sessions.put_turn(con, session, user, question_id, turn)
+    return {
+        "action": "followup", "question_id": question_id,
+        "chain_id": turn.chain_id, "question": question,
+        "mode": session["mode"], "challenge_reason": event,
+        "prompt_version": outcome.version,
+    }
+
+
 @router.post("/sessions/{public_id}/next")
 async def next_step(
     public_id: str, form: NextForm, user: dict = Depends(get_current_user)
 ):
-    """统一编排面试下一步：按场次模块分发（科研/专业知识/英语/综合素质）。学生端只返回问题。"""
+    """统一编排面试下一步：按场次模块分发（科研/专业知识/英语/专业素养）。学生端只返回问题。"""
     with db.interview_step() as con:
         session = sessions.get_session(con, public_id, user)
         if session["status"] == "completed":
@@ -315,153 +366,33 @@ async def next_step(
             "SELECT * FROM session_turns WHERE session_id=? ORDER BY id",
             (session["id"],),
         ).fetchall()
+        if not turns:
+            return _next_main(con, session, user, turns)
+        if sessions.seconds_left(session) <= 0:
+            return {"action": "end", "reason": "时间耗尽", "end_reason": "时间耗尽",
+                    "module": sessions.direction(session)}
+        if turns[-1]["answer_status"] == "pending":
+            raise Conflict("请先提交上一题的回答")
+        if form.skip or turns[-1]["answer_status"] == "skipped" or not llm.configured():
+            return _next_main(con, session, user, turns)
+
+        import interview_comprehensive
+        import interview_english
+        import interview_knowledge
+
         if session["module"] == "科研项目":
-            return await _research_next(con, session, user, turns, form)
-        if session["module"] == "专业知识":
-            import interview_knowledge
-
-            return await interview_knowledge.next_step(con, session, user, turns, form)
-        if session["module"] == "英语面试":
-            import interview_english
-
-            return await interview_english.next_step(con, session, user, turns, form)
-        if session["module"] == "综合素质":
-            import interview_comprehensive
-
-            return await interview_comprehensive.next_step(con, session, user, turns, form)
-        raise Conflict("未知面试模块")
-
-
-async def _research_next(con, session, user, turns, form: NextForm):
-    if session["project_id"] is None:
-        raise Conflict("该场次没有关联项目")
-    project = con.execute(
-        "SELECT * FROM projects WHERE id=?", (session["project_id"],)
-    ).fetchone()
-    if not project:
-        raise NotFound("关联项目不存在")
-    sources = _project_sources(con, session["project_id"])
-
-    if not turns:
-        if project["status"] != "confirmed":
-            raise Conflict("请先核对项目档案并确认项目")
-        row, version = await _first_question(con, session, project, user, sources, [])
-        return {
-            "action": "first_question",
-            "question_id": row["question_id"],
-            "chain_id": row["chain_id"],
-            "question": row["question"],
-            "module": session["module"],
-            "mode": session["mode"],
-            "prompt_version": version,
-        }
-
-    last = turns[-1]
-    seconds = sessions.seconds_left(session)
-    if seconds <= 0:
-        # 任务书/原始 Prompt：时间耗尽直接结束
-        return {"action": "end", "reason": "时间耗尽", "end_reason": "时间耗尽", "module": session["module"]}
-    if last["answer_status"] == "pending":
-        raise Conflict("请先提交上一题的回答")
-    chain_turns = [t for t in turns if t["chain_id"] == last["chain_id"]]
-    main = next(t for t in chain_turns if t["parent_id"] is None)
-    max_followups = app_config.followup_limit("科研项目", session["mode"])
-    used = last["followup_depth"]
-    skip = form.skip or last["answer_status"] == "skipped"
-    # 压力模式：统一调度器触发随机压力事件（正常模式不触发）
-    import pressure
-
-    pressure_event = (
-        pressure.roll_pressure_event(con, session, last["chain_id"])
-        if session["mode"] == "压力"
-        else None
-    )
-    # Prefer passages linked to this question, with a fallback for legacy rows.
-    source_ids = set(json.loads(main["source_ids"] or "[]"))
-    linked = [source for source in sources if source["source_id"] in source_ids]
-    # Other passages can establish whether a statement is grounded, so include
-    # them whenever the linked set cannot be resolved in the current version.
-    scoped_sources = linked if linked and len(linked) == len(source_ids) else sources
-    outcome = await _call_prompt(
-        "P04",
-        {
-            "point": {
-                "point_id": main["point_id"],
-                "dimension": main["dimension"],
-                "criteria": json.loads(main["criteria"]) if main["criteria"] else [],
-            },
-            "chain": [
-                {
-                    "question_id": t["question_id"],
-                    "question": t["question"],
-                    "answer": t["answer"],
-                    "answer_status": t["answer_status"],
-                    "hint_used": bool(t["hint_used"]),
-                }
-                for t in chain_turns
-            ],
-            "sources": scoped_sources,
-            "used": used,
-            "max_followups": max_followups,
-            "seconds_left": seconds,
-            "mode": session["mode"],
-            "skip": skip,
-            "pressure_event": pressure_event,
-        },
-    )
-    data = outcome.data
-    # P04 的暂时判断随本轮问答落库（供 P05 评分与 P06 诊断流程引用，不直接更新长期能力）
-    con.defer(
-        "UPDATE session_turns SET analysis=? WHERE id=?",
-        (json.dumps(data.model_dump(mode="json"), ensure_ascii=False), last["id"]),
-    )
-    # 后端强制：跳过或达到追问上限时禁止继续追问同一考点（设计文档硬约束）
-    if data.action == "switch" or (data.action == "followup" and (skip or used >= max_followups)):
-        has_unused = con.execute(
-            "SELECT 1 FROM points p WHERE p.project_id=? AND p.public_id NOT IN "
-            "(SELECT point_id FROM session_turns WHERE session_id=? AND parent_id IS NULL)",
-            (project["id"], session["id"]),
-        ).fetchone()
-        data.action = "switch" if has_unused else "end"
-    if data.action == "followup":
-        if not data.next_question:
-            raise ExternalServiceError("模型未返回追问内容，转人工核对")
-        question_id = sessions.next_question_id(con, session["id"])
-        form_turn = sessions.TurnPut(
-            chain_id=last["chain_id"],
-            parent_id=last["question_id"],
-            point_id=main["point_id"],
-            dimension=main["dimension"],
-            difficulty=main["difficulty"],
-            question=data.next_question,
-            intent=data.reason,
-            criteria=json.loads(main["criteria"]) if main["criteria"] else [],
-            alternatives=None,
-            source_ids=_valid_source_ids(sources, data.evidence_ids),
-            answer_status="pending",
-            challenge_reason=pressure_event,
-            prompt_version=outcome.version,
-        )
-        row = sessions.put_turn(con, session, user, question_id, form_turn)
-        return {
-            "action": "followup",
-            "question_id": row["question_id"],
-            "chain_id": row["chain_id"],
-            "question": row["question"],
-            "module": session["module"],
-            "mode": session["mode"],
-            "challenge_reason": pressure_event,
-            "prompt_version": outcome.version,
-        }
-    if data.action == "switch":
-        row, version = await _first_question(con, session, project, user, sources, turns)
-        return {
-            "action": "switch",
-            "question_id": row["question_id"],
-            "chain_id": row["chain_id"],
-            "question": row["question"],
-            "module": session["module"],
-            "mode": session["mode"],
-            "prompt_version": version,
-        }
-    return {"action": "end", "reason": data.reason, "module": session["module"]}
+            analyze = _research_next
+        else:
+            analyze = {
+                "专业知识": interview_knowledge.next_step,
+                "英语面试": interview_english.next_step,
+                "综合素质": interview_comprehensive.next_step,
+            }[session["module"]]
+        step = await analyze(con, session, user, turns, form)
+        if step["action"] == "followup":
+            step["module"] = sessions.direction(session)
+            return step
+        result = _next_main(con, session, user, turns)
+        if "feedback" in step:
+            result["feedback"] = step["feedback"]
+        return result
